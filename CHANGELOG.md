@@ -21,8 +21,10 @@
 - Coordenadas de clique, deltas de scroll e dimensões de screenshot em pixels
   CSS do viewport; cliques por `--selector`; screenshots PNG de viewport ou
   página inteira, com o caminho impresso para o agente ler.
-- `browser doctor` diagnostica um Chromium ausente (caminho, origem, versão e
-  diretórios procurados) e `AURI_CHROME` permite apontar um binário próprio.
+- `browser doctor` responde `available true` com caminho, origem e versão quando
+  encontra um Chromium, ou `available false` com os caminhos procurados quando
+  não encontra; `AURI_CHROME` permite apontar um binário próprio (um único
+  caminho procurado costuma indicar que a variável foi definida e rejeitada).
 - A skill gerenciada ganhou a seção de navegador, incluindo os verbos, os
   formatos de texto/JSON e o limite de confiança do conteúdo da página.
 

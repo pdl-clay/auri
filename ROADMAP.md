@@ -25,7 +25,7 @@ itens só entram quando eu preciso deles ou quando alguém contribui.
   apenas de releases estáveis.
 - Instalador de AppImage com verificação de assinatura e SHA-256.
 
-## v0.1.6 — entregue
+## v0.1.6 — não lançado
 
 - Cartões de navegador no canvas e no menu de criação: um Chromium headless por
   cartão, frame ao vivo, clique e scroll humanos e barra de endereço navegável.
