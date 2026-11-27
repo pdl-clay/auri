@@ -699,6 +699,13 @@ fn card_target(store: &WorkspaceStore, workspace: &WorkspaceState, target: &str)
         .unwrap_or(ConnectionTarget::Card(u64::MAX))
 }
 
+/// Browser verbs resolve a browser only. `card_target` would let a same-named
+/// terminal or agent authorize access to a browser the caller is not connected
+/// to, because its resolution order is agents, then terminals, then browsers.
+fn browser_target(workspace: &WorkspaceState, target: &str) -> ConnectionTarget {
+    ConnectionTarget::Card(Canvas::resolve_browser_target(workspace, target).unwrap_or(u64::MAX))
+}
+
 /// Every endpoint connected directly to this card, across workspaces. Only
 /// stored edges qualify: disconnected cards and notes never reach the picker.
 fn connected_mentions(
@@ -972,7 +979,7 @@ fn action_for_request(store: &WorkspaceStore, workspace: &WorkspaceState, reques
         Request::BrowserClients | Request::BrowserDoctor => Action::List,
         Request::BrowserNew { .. } => Action::BrowserNew,
         Request::BrowserRemove { target } => {
-            Action::BrowserRemove { target: card_target(store, workspace, target) }
+            Action::BrowserRemove { target: browser_target(workspace, target) }
         }
         Request::BrowserGoto { target, .. }
         | Request::BrowserClient { target, .. }
@@ -984,7 +991,7 @@ fn action_for_request(store: &WorkspaceStore, workspace: &WorkspaceState, reques
         | Request::BrowserState { target }
         | Request::BrowserBack { target }
         | Request::BrowserReload { target } => {
-            Action::BrowserControl { target: card_target(store, workspace, target) }
+            Action::BrowserControl { target: browser_target(workspace, target) }
         }
     }
 }
@@ -1095,19 +1102,26 @@ fn browser_doctor_response(json: bool) -> Response {
     Response::Ok(lines.join("\n"))
 }
 
-/// A caller-supplied path is valid unless its parent is missing; the worker
-/// creates a missing directory `0700` and the file `0600`.
+/// A caller-supplied path is valid unless it is empty, names no file, names an
+/// existing directory, or its parent is missing; the worker creates a missing
+/// directory `0700` and the file `0600`.
 fn browser_screenshot_path_is_invalid(path: &Path) -> bool {
     path.as_os_str().is_empty()
         || path.file_name().is_none()
+        || path.is_dir()
         || path.parent().is_none_or(|parent| !parent.is_dir())
+}
+
+/// A page title or URL must not forge extra rows in a line-oriented reply.
+fn text_row(value: &str) -> String {
+    value.replace(['\r', '\n'], " ")
 }
 
 fn browser_state_text(snapshot: &BrowserSnapshot) -> String {
     format!(
         "url {}\ntitle {}\nclient {}\nviewport {}x{}\nscroll {},{}\nready {}",
-        snapshot.url,
-        snapshot.title,
+        text_row(&snapshot.url),
+        text_row(&snapshot.title),
         snapshot.client_id,
         snapshot.viewport_width,
         snapshot.viewport_height,
@@ -2640,29 +2654,38 @@ impl Canvas {
                     Err(error) => return Response::Err(error),
                 };
                 if json {
+                    // A non-blocking navigate may still answer with the old
+                    // page; never echo a URL other than the one requested.
+                    let (url, title, ready) = if snapshot.url == normalized {
+                        (snapshot.url, snapshot.title, snapshot.ready)
+                    } else {
+                        (normalized.clone(), String::new(), false)
+                    };
                     Response::Ok(
                         serde_json::json!({
-                            "url": snapshot.url,
-                            "title": snapshot.title,
+                            "url": url,
+                            "title": title,
                             "client": snapshot.client_id,
-                            "ready": snapshot.ready,
+                            "ready": ready,
                         })
                         .to_string(),
                     )
                 } else {
-                    Response::Ok(normalized)
+                    Response::Ok(text_row(&normalized))
                 }
             }
             Request::BrowserClient { client, .. } => {
                 let Some(client) = browser::client_by_id(&client) else {
                     return Response::Err("unknown_client".into());
                 };
-                card.update(cx, |card, cx| card.set_client(client, cx));
-                // The switch is queued before this snapshot command, so the
-                // state reflects the new emulation when it answers.
-                if let Err(error) = browser_command_state(&card, cx) {
+                // Wait for the switch so a dead browser or a timeout is not
+                // reported as success; only then record it locally and persist.
+                if let Err(error) =
+                    card.update(cx, |card, _| card.command(BrowserOp::Client(client)))
+                {
                     return Response::Err(error);
                 }
+                card.update(cx, |card, cx| card.confirm_client(client, cx));
                 self.persist_browser_client(workspace, browser_id, client.id, cx);
                 Response::Ok(if json {
                     serde_json::json!({ "client": client.id }).to_string()
@@ -2673,9 +2696,9 @@ impl Canvas {
             Request::BrowserClick { x, y, selector, .. } => {
                 let op = match selector {
                     Some(selector) => BrowserOp::ClickSelector(selector),
-                    None => BrowserOp::Click {
-                        x: x.unwrap_or_default(),
-                        y: y.unwrap_or_default(),
+                    None => match (x, y) {
+                        (Some(x), Some(y)) => BrowserOp::Click { x, y },
+                        _ => return Response::Err("browser_bad_click".into()),
                     },
                 };
                 browser_command_ok(&card, op, json, cx)
@@ -2694,12 +2717,11 @@ impl Canvas {
                 browser_command_ok(&card, BrowserOp::Reload, json, cx)
             }
             Request::BrowserState { .. } => {
-                let snapshot = match card.read(cx).snapshot().cloned() {
-                    Some(snapshot) => snapshot,
-                    None => match browser_command_state(&card, cx) {
-                        Ok(snapshot) => snapshot,
-                        Err(error) => return Response::Err(error),
-                    },
+                // Always ask the session: a dead browser keeps its last
+                // snapshot, and a stale Ok would hide that failure.
+                let snapshot = match browser_command_state(&card, cx) {
+                    Ok(snapshot) => snapshot,
+                    Err(error) => return Response::Err(error),
                 };
                 Response::Ok(if json {
                     browser_state_json(&snapshot)
@@ -8441,6 +8463,48 @@ mod dispatch_tests {
             })
         });
         assert!(matches!(response, Response::Err(reason) if reason.starts_with("browser_unavailable")));
+    }
+
+    #[test]
+    fn browser_verbs_authorize_the_browser_not_a_same_named_terminal() {
+        let mut store = WorkspaceStore::new();
+        let workspace = store.add("Auri".into(), WorkspaceIcon::Star, std::env::temp_dir());
+        let terminal = store.workspace_mut(workspace.id).unwrap().canvas.add();
+        assert_eq!(terminal.title, "Terminal 1");
+        let browser = store.workspace_mut(workspace.id).unwrap().canvas.add_browser(
+            "Terminal 1".into(),
+            "https://a.test".into(),
+            "desktop".into(),
+            bounds(),
+        );
+        let caller = store
+            .workspace_mut(workspace.id)
+            .unwrap()
+            .canvas
+            .add_agent(AgentKind::Claude, bounds());
+        store
+            .workspace_mut(workspace.id)
+            .unwrap()
+            .canvas
+            .connect(caller.id, ConnectionTarget::Card(terminal.id));
+
+        let workspace = store.workspaces().iter().find(|item| item.id == workspace.id).unwrap();
+        let action = action_for_request(
+            &store,
+            workspace,
+            &Request::BrowserState { target: "Terminal 1".into() },
+        );
+        assert_eq!(
+            action,
+            Action::BrowserControl { target: ConnectionTarget::Card(browser.id) },
+            "the browser name must resolve to the browser, not the terminal"
+        );
+        let principal = Principal::from(workspace.canvas.agent(caller.id).unwrap());
+        assert_eq!(
+            authorize(workspace, Some(&principal), &action),
+            Err(Denied::NotConnected),
+            "an edge to the same-named terminal must not authorize the browser"
+        );
     }
 
     #[test]

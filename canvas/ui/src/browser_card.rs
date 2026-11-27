@@ -277,6 +277,14 @@ impl BrowserCard {
         cx.notify();
     }
 
+    /// Record a client switch that already ran over the session. Unlike
+    /// [`Self::set_client`], this sends nothing; the host command applied the
+    /// emulation and only needs the local field to match.
+    pub fn confirm_client(&mut self, client: &'static BrowserClient, cx: &mut Context<Self>) {
+        self.client = client;
+        cx.notify();
+    }
+
     /// Normalize and load a URL. Persisting it is the canvas' job.
     pub fn navigate(&mut self, url: String, cx: &mut Context<Self>) -> Result<(), String> {
         let normalized = browser::normalize_url(&url)?;
