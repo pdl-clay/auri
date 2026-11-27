@@ -228,6 +228,20 @@ fn secure_dir(path: &Path) -> std::io::Result<()> {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
 }
 
+/// Create the screenshot's parent only when it is missing.
+///
+/// An existing directory keeps its permissions: the path comes from the user,
+/// so chmod-ing it would silently lock down something like `/tmp`.
+fn ensure_screenshot_dir(path: &Path) -> std::io::Result<()> {
+    let Some(parent) = path.parent() else {
+        return Ok(());
+    };
+    if parent.as_os_str().is_empty() || parent.exists() {
+        return Ok(());
+    }
+    secure_dir(parent)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn worker(
     client: &'static BrowserClient,
@@ -700,9 +714,7 @@ fn screenshot(
         .decode(captured.data)
         .map_err(|error| format!("screenshot decode failed: {error}"))?;
 
-    if let Some(parent) = path.parent() {
-        secure_dir(parent).map_err(|error| format!("screenshot directory failed: {error}"))?;
-    }
+    ensure_screenshot_dir(path).map_err(|error| format!("screenshot directory failed: {error}"))?;
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create(true)
@@ -813,6 +825,25 @@ mod tests {
             0, 1, 144, 0, 0, 3, 132, 8, 6, 0, 0, 0,
         ];
         assert_eq!(png_size(&png), Some((400, 900)));
+    }
+
+    #[test]
+    fn screenshot_parent_does_not_chmod_an_existing_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let existing = dir.path().join("existing");
+        std::fs::create_dir(&existing).unwrap();
+        std::fs::set_permissions(&existing, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        ensure_screenshot_dir(&existing.join("shot.png")).unwrap();
+        let mode = std::fs::metadata(&existing).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o755, "an existing directory keeps its permissions");
+
+        let missing = dir.path().join("missing").join("shot.png");
+        ensure_screenshot_dir(&missing).unwrap();
+        let created = missing.parent().unwrap();
+        assert!(created.is_dir());
+        let mode = std::fs::metadata(created).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "a created screenshot directory is private");
     }
 
     #[test]
