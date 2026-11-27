@@ -1126,19 +1126,39 @@ fn next_card_bounds(workspace: &WorkspaceState) -> CardBounds {
     }
 }
 
-/// A browser opens at the card row's next slot; touch profiles use their
-/// narrower phone/tablet frame while desktop profiles get the wide one.
+/// A browser opens after the rightmost existing card, so a narrow touch
+/// viewport never lands on top of a wide terminal; touch profiles use their
+/// phone/tablet frame and desktop profiles the wide one.
 fn next_browser_bounds(workspace: &WorkspaceState, client: &BrowserClient) -> CardBounds {
-    let index = workspace.canvas.terminals().len()
-        + workspace.canvas.agents().len()
-        + workspace.canvas.browsers().len();
+    let right = workspace
+        .canvas
+        .terminals()
+        .iter()
+        .filter_map(|terminal| terminal.bounds)
+        .map(|bounds| bounds.x + bounds.width)
+        .chain(
+            workspace
+                .canvas
+                .agents()
+                .iter()
+                .map(|agent| agent.bounds.x + agent.bounds.width),
+        )
+        .chain(
+            workspace
+                .canvas
+                .browsers()
+                .iter()
+                .map(|browser| browser.bounds.x + browser.bounds.width),
+        )
+        .fold(f32::NEG_INFINITY, f32::max)
+        .max(SPACE_PANEL - CARD_GAP);
     let (width, height) = if client.mobile {
         (BROWSER_MOBILE_WIDTH, BROWSER_MOBILE_HEIGHT)
     } else {
         (BROWSER_DESKTOP_WIDTH, BROWSER_DESKTOP_HEIGHT)
     };
     CardBounds {
-        x: SPACE_PANEL + index as f32 * (width + CARD_GAP),
+        x: right + CARD_GAP,
         y: SPACE_PANEL,
         width,
         height,
@@ -2641,8 +2661,9 @@ impl Canvas {
         Ok(())
     }
 
-    /// Create the live browser entity for a persisted card. The card starts
-    /// its own worker, so nothing here touches Chromium on the UI thread.
+    /// Create the live browser entity for a persisted card. `BrowserCard::new`
+    /// discovers the binary on the caller thread (a few stat calls) and starts
+    /// Chromium on its own worker.
     pub fn spawn_browser_card(
         &mut self,
         workspace: WorkspaceId,
@@ -3550,7 +3571,9 @@ impl Canvas {
     }
 
     /// Create a browser card immediately: the menu has no placement step.
-    pub fn add_browser(&mut self, cx: &mut Context<Self>) {
+    /// An unloaded workspace is rebuilt first so the menu cannot leave saved
+    /// cards with no live entities behind a hidden notice.
+    pub fn add_browser(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.clear_note_selection(cx);
         self.placing = false;
         self.placing_text = false;
@@ -3564,6 +3587,24 @@ impl Canvas {
             cx.notify();
             return;
         };
+        if self
+            .store
+            .workspaces()
+            .iter()
+            .find(|item| item.id == workspace_id)
+            .is_some_and(|workspace| workspace.unloaded)
+        {
+            self.load_workspace(workspace_id, window, cx);
+        }
+        if self
+            .store
+            .workspaces()
+            .iter()
+            .find(|item| item.id == workspace_id)
+            .is_none_or(|workspace| workspace.unloaded)
+        {
+            return;
+        }
         let client = browser::resolve_client("desktop");
         let id = {
             let Some(workspace) = self.store.workspace_mut(workspace_id) else {
@@ -3572,14 +3613,15 @@ impl Canvas {
                 return;
             };
             let bounds = next_browser_bounds(workspace, client);
-            let browser = workspace.canvas.add_browser(
-                "Navegador".into(),
-                "about:blank".into(),
-                client.id.to_string(),
-                bounds,
-            );
-            workspace.mark_loaded();
-            browser.id
+            workspace
+                .canvas
+                .add_browser(
+                    "Navegador".into(),
+                    "about:blank".into(),
+                    client.id.to_string(),
+                    bounds,
+                )
+                .id
         };
         self.error = None;
         if let Err(error) = self.spawn_browser_card(workspace_id, id, cx) {
@@ -4392,10 +4434,23 @@ impl Canvas {
                 card.update(cx, |card, cx| card.end_drag(cx));
             }
         }
+        for group in self.browsers.values() {
+            for (_, card) in group {
+                card.update(cx, |card, cx| {
+                    card.end_drag(cx);
+                });
+            }
+        }
         let mut terminals = Vec::new();
         for (workspace_id, group) in &self.cards {
             for (id, card) in group {
                 terminals.push((*workspace_id, *id, card_bounds(&card.read(cx).bounds())));
+            }
+        }
+        let mut browsers = Vec::new();
+        for (workspace_id, group) in &self.browsers {
+            for (id, card) in group {
+                browsers.push((*workspace_id, *id, card_bounds(&card.read(cx).bounds())));
             }
         }
         let mut notes = Vec::new();
@@ -4420,6 +4475,11 @@ impl Canvas {
             if let Some(workspace) = self.store.workspace_mut(workspace_id) {
                 changed |= workspace.canvas.set_note_bounds(id, bounds);
                 changed |= workspace.canvas.set_note_text(id, text);
+            }
+        }
+        for (workspace_id, id, bounds) in browsers {
+            if let Some(workspace) = self.store.workspace_mut(workspace_id) {
+                changed |= workspace.canvas.set_browser_bounds(id, bounds);
             }
         }
         if changed || proxy_moved {
@@ -6312,13 +6372,13 @@ impl Render for Canvas {
                                                     })
                                                     .on_mouse_down(
                                                         MouseButton::Left,
-                                                        cx.listener(move |this, _, _, cx| match option {
+                                                        cx.listener(move |this, _, window, cx| match option {
                                                             AddOption::Agent => {
                                                                 this.menu.open_context_agent_list();
                                                                 cx.notify();
                                                             }
                                                             AddOption::Terminal => this.begin_placement(cx),
-                                                            AddOption::Browser => this.add_browser(cx),
+                                                            AddOption::Browser => this.add_browser(window, cx),
                                                             AddOption::Note => this.begin_text_placement(cx),
                                                         }),
                                                     )
@@ -6909,12 +6969,36 @@ mod tests {
     }
 
     #[test]
-    fn add_submenu_lists_agent_before_terminal_and_note() {
+    fn add_submenu_lists_agent_terminal_browser_and_note() {
         let labels: Vec<_> = ADD_OPTIONS.into_iter().map(AddOption::label).collect();
         assert_eq!(labels, ["Agente", "Terminal", "Navegador", "Bloco de texto"]);
         assert_eq!(ADD_OPTIONS[0], AddOption::Agent);
         assert_eq!(ADD_OPTIONS[0].icon(), "agent-omp.svg");
         assert_eq!(AddOption::Browser.icon(), "globe.svg");
+    }
+
+    #[test]
+    fn next_browser_bounds_clears_an_existing_wide_terminal() {
+        let mut store = WorkspaceStore::new();
+        let workspace = store.add("A".into(), WorkspaceIcon::Star, std::env::temp_dir());
+        let terminal = store.workspace_mut(workspace.id).unwrap().canvas.add();
+        store
+            .workspace_mut(workspace.id)
+            .unwrap()
+            .canvas
+            .set_terminal_bounds(
+                terminal.id,
+                CardBounds { x: 16.0, y: 16.0, width: 960.0, height: 600.0 },
+            );
+        let state = store.workspaces().iter().find(|item| item.id == workspace.id).unwrap();
+        let client = crate::browser::resolve_client("pixel-8");
+        let bounds = next_browser_bounds(state, client);
+        assert!(
+            bounds.x >= 16.0 + 960.0 + CARD_GAP,
+            "a phone browser must start after the terminal: {bounds:?}"
+        );
+        assert_eq!(bounds.width, BROWSER_MOBILE_WIDTH);
+        assert_eq!(bounds.height, BROWSER_MOBILE_HEIGHT);
     }
 
     #[test]

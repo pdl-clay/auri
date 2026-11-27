@@ -408,8 +408,9 @@ impl BrowserCard {
     }
 
     /// End a move/resize gesture; reports whether one was active so the
-    /// matching mouse-up does not also count as a page click.
-    fn end_drag(&mut self, cx: &mut Context<Self>) -> bool {
+    /// matching mouse-up does not also count as a page click. `pub(crate)` so
+    /// the canvas catch-all can end drags released over another card.
+    pub(crate) fn end_drag(&mut self, cx: &mut Context<Self>) -> bool {
         let active = self.frame.end_drag();
         if active {
             cx.notify();
