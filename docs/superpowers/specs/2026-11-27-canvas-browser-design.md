@@ -1,7 +1,7 @@
 # Navegador no canvas — desenho
 
 Data: 2026-11-27
-Status: rascunho — aguardando aprovação do dono
+Status: aprovado em 2026-11-27
 
 ## Intenção
 
@@ -250,7 +250,9 @@ padrão: `pt-BR`.
 - Início: carregar workspace → criar estado GPUI do cartão → subir Chromium →
   abrir URL salva (ou `about:blank`) → aplicar cliente → iniciar screencast.
 - Fim: apagar cartão, descarregar workspace ou fechar o app → parar screencast,
-  matar o grupo do processo, remover `user_data_dir` temporário.
+  encerrar o Chromium (fechamento normal e, se o CDP não responder em 500 ms,
+  `SIGKILL` no PID do navegador; o Chromium encerra os próprios filhos),
+  remover `user_data_dir` temporário.
 - Falha ao achar binário ou subir o Chromium: cartão mostra erro acionável,
   `auri browser state` devolve `browser_unavailable` e o app segue funcionando.
 - `auri browser doctor` (admin ou livre) imprime binário encontrado, versão e
@@ -307,3 +309,11 @@ chamada.
    tablet) selecionáveis por cartão. Se você quis dizer "quais agentes podem
    usar o navegador", isso já é o grafo de conexões + papel de administrador;
    confirmar se basta ou se quer uma lista explícita de clientes autorizados.
+
+## Respostas do dono (2026-11-27)
+
+1. **Motor:** Chromium headless + CDP, com perfis emulados. Playwright fica
+   para uma camada futura se houver necessidade de WebKit/Firefox reais.
+2. **"Clientes":** perfis de dispositivo selecionáveis por cartão, como
+   descrito. A autorização de quem dirige continua sendo o grafo de conexões
+   + papel de administrador.
