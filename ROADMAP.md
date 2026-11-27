@@ -25,6 +25,21 @@ itens só entram quando eu preciso deles ou quando alguém contribui.
   apenas de releases estáveis.
 - Instalador de AppImage com verificação de assinatura e SHA-256.
 
+## v0.1.6 — entregue
+
+- Cartões de navegador no canvas e no menu de criação: um Chromium headless por
+  cartão, frame ao vivo, clique e scroll humanos e barra de endereço navegável.
+- CLI `auri browser` com `new`, `remove`, `clients`, `doctor`, `goto`, `client`,
+  `click`, `scroll`, `type`, `key`, `screenshot`, `state`, `back` e `reload`.
+  Controle exige aresta desenhada ou admin; criar e remover são só de admin.
+- Seis perfis de viewport (`desktop`, `notebook`, `iphone-15`, `iphone-se`,
+  `pixel-8`, `ipad-mini`), com user agent, locale e touch coerentes.
+- Persistência do cartão, da URL e do perfil; fechar o workspace ou remover o
+  cartão encerra o Chromium e descarta o perfil temporário.
+- Limitação: a emulação usa apenas o Chromium instalado, não o motor real de
+  cada plataforma. Páginas que dependem de WebKit/Firefox ou de diferenças de
+  engine podem renderizar ou se comportar diferente do aparelho emulado.
+
 ## Em consideração (sem prazo)
 
 - Nome persistido para notas e endereçamento mais estável no CLI.
@@ -35,6 +50,8 @@ itens só entram quando eu preciso deles ou quando alguém contribui.
 - Fechar menus/dialogs ao entrar no modo conexão e tratar botão direito.
 - Suportar nomes/caminhos com caracteres de controle em todos os pontos de
   entrada.
+- Trocar a emulação do Chromium por Playwright ou múltiplos motores, para
+  capturar e testar páginas no WebKit/Firefox reais mantendo o mesmo CLI.
 - Adaptador MCP opcional sobre o mesmo CLI (não é prioridade).
 - Alcance transitório entre workspaces (não planejado para já).
 - Suporte explícito a macOS/Windows (o transporte hoje é Unix socket).

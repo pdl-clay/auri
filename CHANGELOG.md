@@ -1,5 +1,31 @@
 # Changelog
 
+## [v0.1.6] — não lançado
+
+### Adicionado
+
+- Cartões de navegador no canvas: um Chromium headless por cartão, frame ao
+  vivo via screencast, clique e scroll humanos sobre o viewport e barra de
+  endereço navegável. O cartão entra no menu de criação e persiste URL, perfil e
+  geometria; fechar o workspace ou remover o cartão encerra o processo e apaga o
+  perfil temporário.
+- CLI `auri browser` com `new`, `remove`, `clients`, `doctor`, `goto`, `client`,
+  `click`, `scroll`, `type`, `key`, `screenshot`, `state`, `back` e `reload`.
+  `auri list` mostra `browser <id> <nome> <perfil>` para os cartões visíveis ao
+  chamador; verbos de controle exigem aresta desenhada pelo usuário ou papel
+  admin, e `new`/`remove` são exclusivos de admin.
+- Seis perfis de viewport — `desktop`, `notebook`, `iphone-15`, `iphone-se`,
+  `pixel-8` e `ipad-mini` — com user agent, locale pt-BR e eventos de toque nos
+  perfis móveis. `browser client <endereço> <perfil>` troca o viewport e
+  recarrega a página.
+- Coordenadas de clique, deltas de scroll e dimensões de screenshot em pixels
+  CSS do viewport; cliques por `--selector`; screenshots PNG de viewport ou
+  página inteira, com o caminho impresso para o agente ler.
+- `browser doctor` diagnostica um Chromium ausente (caminho, origem, versão e
+  diretórios procurados) e `AURI_CHROME` permite apontar um binário próprio.
+- A skill gerenciada ganhou a seção de navegador, incluindo os verbos, os
+  formatos de texto/JSON e o limite de confiança do conteúdo da página.
+
 ## [v0.1.5] — 2026-11-27
 
 ### Corrigido
