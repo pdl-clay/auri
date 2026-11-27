@@ -3810,6 +3810,8 @@ impl Canvas {
             .is_some_and(|workspace| {
                 if workspace.canvas.agent(id).is_some() {
                     workspace.canvas.set_agent_bounds(id, bounds)
+                } else if workspace.canvas.browser(id).is_some() {
+                    workspace.canvas.set_browser_bounds(id, bounds)
                 } else {
                     workspace.canvas.set_terminal_bounds(id, bounds)
                 }
@@ -5235,25 +5237,12 @@ impl Render for Canvas {
         } else {
             Vec::new()
         };
-        // The live entity outlives its persisted state by one frame when its
-        // close button calls `remove`; never paint that zombie.
         let browsers: Vec<_> = if canvas_visible {
             active
-                .and_then(|id| self.browsers.get(&id).map(|group| (id, group)))
-                .map(|(workspace_id, group)| {
-                    let persisted = self
-                        .store
-                        .workspaces()
-                        .iter()
-                        .find(|workspace| workspace.id == workspace_id)
-                        .map(|workspace| workspace.canvas.browsers());
+                .and_then(|id| self.browsers.get(&id))
+                .map(|group| {
                     group
                         .iter()
-                        .filter(|(id, _)| {
-                            persisted
-                                .as_ref()
-                                .is_some_and(|browsers| browsers.iter().any(|browser| browser.id == *id))
-                        })
                         .map(|(_, card)| div().child(card.clone()))
                         .collect()
                 })
@@ -9357,6 +9346,7 @@ pub(crate) mod test_support {
                 bounds,
                 weak,
                 client,
+                browser.name.clone(),
                 browser.url.clone(),
                 error,
                 cx,

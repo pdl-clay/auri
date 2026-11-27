@@ -2279,8 +2279,18 @@ fn unavailable_browser_card_renders_the_binary_hint() {
     });
     vcx.run_until_parked();
     assert!(vcx.debug_bounds("browser-card").is_some());
+    assert!(vcx.debug_bounds("browser-title").is_some());
     assert!(vcx.debug_bounds("browser-unavailable").is_some());
     assert!(vcx.debug_bounds("browser-body").is_some());
+    let name = vcx.read(|cx| {
+        view.read(cx)
+            .browser_card_for_test(workspace.id, browser.id)
+            .expect("the browser card is mounted")
+            .read(cx)
+            .name()
+            .to_string()
+    });
+    assert_eq!(name, "Docs", "the header shows the persisted card name");
 }
 
 /// Each screencast frame replaces the previous texture; the old one must be

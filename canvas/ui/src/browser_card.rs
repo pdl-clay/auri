@@ -28,7 +28,7 @@ use crate::theme::*;
 
 /// How long a UI-initiated command may wait for the worker before reporting a
 /// timeout. Header buttons use the non-blocking `send` path instead.
-const BROWSER_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
+const BROWSER_COMMAND_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BrowserStatus {
@@ -48,6 +48,7 @@ pub struct BrowserCard {
     connect_source: bool,
     canvas: WeakEntity<Canvas>,
     client: &'static BrowserClient,
+    name: String,
     url: String,
     address_text: String,
     address_focused: bool,
@@ -132,12 +133,33 @@ impl BrowserCard {
         // and failures into card state; the task ends with the entity.
         if let Some(receiver) = events {
             cx.spawn(async move |this, cx| {
-                while let Ok(event) = receiver.recv().await {
-                    if this
-                        .update(cx, |card, cx| card.apply_event(event, cx))
-                        .is_err()
-                    {
-                        break;
+                loop {
+                    match receiver.recv().await {
+                        Ok(event) => {
+                            if this
+                                .update(cx, |card, cx| card.apply_event(event, cx))
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        Err(_) => {
+                            // The worker ended without a specific failure
+                            // (e.g. it was killed); never leave the card
+                            // claiming to be starting forever, but keep a more
+                            // precise error already reported by the worker.
+                            let _ = this.update(cx, |card, cx| {
+                                if matches!(card.status, BrowserStatus::Unavailable(_)) {
+                                    return;
+                                }
+                                card.status = BrowserStatus::Unavailable(
+                                    "o processo do navegador terminou".to_string(),
+                                );
+                                card.session = None;
+                                cx.notify();
+                            });
+                            break;
+                        }
                     }
                 }
             })
@@ -160,6 +182,7 @@ impl BrowserCard {
             connect_source: false,
             canvas,
             client,
+            name: state.name.clone(),
             url: url.clone(),
             address_text: url,
             address_focused: false,
@@ -182,6 +205,7 @@ impl BrowserCard {
         bounds: Bounds<Pixels>,
         canvas: WeakEntity<Canvas>,
         client: &'static BrowserClient,
+        name: String,
         url: String,
         error: String,
         _cx: &mut Context<Self>,
@@ -202,6 +226,7 @@ impl BrowserCard {
             connect_source: false,
             canvas,
             client,
+            name,
             address_text: url.clone(),
             url,
             address_focused: false,
@@ -286,6 +311,11 @@ impl BrowserCard {
     }
 
     #[cfg(test)]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    #[cfg(test)]
     pub fn client_id(&self) -> &'static str {
         self.client.id
     }
@@ -325,7 +355,8 @@ impl BrowserCard {
                 self.status = BrowserStatus::Unavailable(detail);
                 // Dropping the session ends the dead worker and its profile.
                 self.session = None;
-                // The last frame stays visible so the card does not flash empty.
+                // The status panel replaces the body; the last frame stays in
+                // memory rather than being released during a paint.
                 cx.notify();
             }
         }
@@ -386,6 +417,19 @@ impl BrowserCard {
         active
     }
 
+    /// Persist the live frame geometry after a move, resize or outside release.
+    fn commit_bounds(&self, cx: &mut App) {
+        let Some(canvas) = self.canvas.upgrade() else {
+            return;
+        };
+        let workspace_id = self.workspace_id;
+        let id = self.id;
+        let bounds = crate::canvas::card_bounds(&self.frame.bounds);
+        let _ = canvas.update(cx, |canvas, cx| {
+            canvas.commit_card_bounds(workspace_id, id, bounds, cx)
+        });
+    }
+
     fn open_connect_menu(&self, position: Point<Pixels>, cx: &mut App) {
         let Some(canvas) = self.canvas.upgrade() else {
             return;
@@ -427,15 +471,21 @@ impl BrowserCard {
             window,
             move |this, state, event: &InputEvent, _, cx| match event {
                 InputEvent::Focus => this.address_focused = true,
-                InputEvent::Blur => this.address_focused = false,
+                InputEvent::Blur => {
+                    this.address_focused = false;
+                    // The post-blur render resyncs the input from address_text.
+                    cx.notify();
+                }
                 InputEvent::PressEnter { secondary: false } => {
                     let text = state.read(cx).value().to_string();
                     let Ok(url) = browser::normalize_url(&text) else {
+                        // Leave the typed text alone; an invalid address is
+                        // never written to the store.
                         return;
                     };
-                    this.address_text = url.clone();
-                    let _ = this.navigate(url.clone(), cx);
-                    if let Some(canvas) = this.canvas.upgrade() {
+                    if this.navigate(url.clone(), cx).is_ok()
+                        && let Some(canvas) = this.canvas.upgrade()
+                    {
                         let _ = canvas.update(cx, |canvas, cx| {
                             canvas.persist_browser_url(workspace_id, id, url, cx)
                         });
@@ -485,7 +535,11 @@ impl Render for BrowserCard {
         let connect_source = self.connect_source;
         let zoom = self.frame.zoom;
         let entity_id = cx.entity_id();
-        let title = url_host(&self.url);
+        let title = if self.name.is_empty() {
+            url_host(&self.url)
+        } else {
+            self.name.clone()
+        };
         let client_id = self.client.id;
         let client_label = self.client.label;
         let address = self.ensure_address(window, cx);
@@ -591,7 +645,9 @@ impl Render for BrowserCard {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseUpEvent, _, cx| {
-                    if this.end_drag(cx) {
+                    let dragged = this.end_drag(cx);
+                    this.commit_bounds(cx);
+                    if dragged {
                         return;
                     }
                     if this.connect_mode || !matches!(this.status, BrowserStatus::Live) {
@@ -603,6 +659,13 @@ impl Render for BrowserCard {
                     if let Some((x, y)) = browser::fit_click(body, viewport, point) {
                         this.send_op(BrowserOp::Click { x, y });
                     }
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.end_drag(cx);
+                    this.commit_bounds(cx);
                 }),
             )
             .on_scroll_wheel(cx.listener(move |this, event: &ScrollWheelEvent, _, cx| {
@@ -700,7 +763,13 @@ impl Render for BrowserCard {
                                     .h(px(ICON_SIZE * zoom))
                                     .text_color(rgb(COLOR_MUTED)),
                             )
-                            .child(div().min_w_0().overflow_hidden().child(title)),
+                            .child(
+                                div()
+                                    .debug_selector(|| "browser-title".to_string())
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .child(title),
+                            ),
                     )
                     .child(
                         div()
