@@ -32,7 +32,7 @@ const LOCALE: &str = "pt-BR";
 
 const DESKTOP: BrowserClient = BrowserClient {
     id: "desktop",
-    label: "Desktop",
+    label: "Computador",
     width: 1440,
     height: 900,
     device_scale_factor: 1.0,
@@ -97,7 +97,7 @@ const PIXEL_8: BrowserClient = BrowserClient {
     mobile: true,
     user_agent: Some(PIXEL_8_USER_AGENT),
     accept_language: ACCEPT_LANGUAGE,
-    platform: "Linux armv81",
+    platform: "Linux armv8l",
     locale: LOCALE,
 };
 
