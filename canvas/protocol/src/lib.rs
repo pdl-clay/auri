@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 /// One requested operation. Targets are the strings `auri list` prints: a
 /// canonical workspace-local id first, then a display name the host resolves.
 /// `Ask::raw` holds the exact bytes to send, after `--raw` escape decoding.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "verb", rename_all = "snake_case")]
 pub enum Request {
     List,
@@ -72,6 +72,70 @@ pub enum Request {
         target: String,
         admin: bool,
     },
+    BrowserNew {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        url: Option<String>,
+    },
+    BrowserRemove {
+        target: String,
+    },
+    BrowserClients,
+    BrowserDoctor,
+    BrowserGoto {
+        target: String,
+        url: String,
+    },
+    BrowserClient {
+        target: String,
+        client: String,
+    },
+    BrowserClick {
+        target: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        x: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        y: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        selector: Option<String>,
+    },
+    BrowserScroll {
+        target: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        x: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        y: Option<f64>,
+        dx: f64,
+        dy: f64,
+    },
+    BrowserType {
+        target: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        selector: Option<String>,
+        text: String,
+    },
+    BrowserKey {
+        target: String,
+        key: String,
+    },
+    BrowserScreenshot {
+        target: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+        full_page: bool,
+    },
+    BrowserState {
+        target: String,
+    },
+    BrowserBack {
+        target: String,
+    },
+    BrowserReload {
+        target: String,
+    },
     Skill,
 }
 
@@ -85,7 +149,7 @@ pub enum Response {
 }
 
 /// A request plus the transport fields the CLI puts on the same line.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct RequestLine {
     pub token: String,
     pub json: bool,
@@ -296,7 +360,96 @@ mod tests {
                 admin: true,
             },
             Request::Skill,
+            Request::BrowserNew {
+                name: Some("Docs".into()),
+                client: Some("pixel-8".into()),
+                url: Some("https://a.test".into()),
+            },
+            Request::BrowserRemove {
+                target: "9".into(),
+            },
+            Request::BrowserClients,
+            Request::BrowserDoctor,
+            Request::BrowserGoto {
+                target: "9".into(),
+                url: "https://a.test".into(),
+            },
+            Request::BrowserClient {
+                target: "9".into(),
+                client: "pixel-8".into(),
+            },
+            Request::BrowserClick {
+                target: "9".into(),
+                x: Some(12.5),
+                y: Some(30.0),
+                selector: None,
+            },
+            Request::BrowserScroll {
+                target: "9".into(),
+                x: None,
+                y: None,
+                dx: 0.0,
+                dy: 600.0,
+            },
+            Request::BrowserType {
+                target: "9".into(),
+                selector: Some("#q".into()),
+                text: "hello".into(),
+            },
+            Request::BrowserKey {
+                target: "9".into(),
+                key: "Enter".into(),
+            },
+            Request::BrowserScreenshot {
+                target: "9".into(),
+                path: Some("/tmp/a.png".into()),
+                full_page: true,
+            },
+            Request::BrowserState {
+                target: "9".into(),
+            },
+            Request::BrowserBack {
+                target: "9".into(),
+            },
+            Request::BrowserReload {
+                target: "9".into(),
+            },
         ]
+    }
+
+    #[test]
+    fn browser_requests_round_trip() {
+        let requests = vec![
+            Request::BrowserNew {
+                name: Some("Docs".into()),
+                client: Some("pixel-8".into()),
+                url: Some("https://a.test".into()),
+            },
+            Request::BrowserClick {
+                target: "9".into(),
+                x: Some(12.5),
+                y: Some(30.0),
+                selector: None,
+            },
+            Request::BrowserScroll {
+                target: "9".into(),
+                x: None,
+                y: None,
+                dx: 0.0,
+                dy: 600.0,
+            },
+            Request::BrowserScreenshot {
+                target: "9".into(),
+                path: Some("/tmp/a.png".into()),
+                full_page: true,
+            },
+            Request::BrowserState {
+                target: "9".into(),
+            },
+        ];
+        for request in requests {
+            assert_eq!(decode(&encode(&request)).unwrap(), request);
+        }
     }
 
     #[test]

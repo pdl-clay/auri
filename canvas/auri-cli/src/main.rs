@@ -7,7 +7,7 @@ use std::process::ExitCode;
 
 use auri_protocol::{Request, RequestLine, Response, decode_escapes, decode_response, encode_line};
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 struct Args {
     json: bool,
     request: Request,
@@ -26,6 +26,7 @@ fn main() -> ExitCode {
 fn run() -> Result<(), (u8, String)> {
     let argv: Vec<String> = env::args().skip(1).collect();
     let Args { json, request } = parse_args(&argv).map_err(|error| (2, error))?;
+    let request = absolutize_screenshot_path(request).map_err(|error| (2, error))?;
 
     // `skill` is local: the host only puts the path in the agent's environment.
     if matches!(request, Request::Skill) {
@@ -74,6 +75,15 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
     let mut name = None;
     let mut command = None;
     let mut admin = None;
+    let mut client = None;
+    let mut url = None;
+    let mut x = None;
+    let mut y = None;
+    let mut dx = None;
+    let mut dy = None;
+    let mut path = None;
+    let mut selector = None;
+    let mut full_page = false;
     let mut positional: Vec<&str> = Vec::new();
 
     let mut iter = argv.iter();
@@ -98,6 +108,31 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
                     other => return Err(format!("--admin must be on|off, got `{other}`")),
                 });
             }
+            "--client" => {
+                client = Some(iter.next().ok_or("--client needs a value")?.clone());
+            }
+            "--url" => {
+                url = Some(iter.next().ok_or("--url needs a value")?.clone());
+            }
+            "--x" => {
+                x = Some(parse_float(iter.next(), "--x")?);
+            }
+            "--y" => {
+                y = Some(parse_float(iter.next(), "--y")?);
+            }
+            "--dx" => {
+                dx = Some(parse_float(iter.next(), "--dx")?);
+            }
+            "--dy" => {
+                dy = Some(parse_float(iter.next(), "--dy")?);
+            }
+            "--path" => {
+                path = Some(iter.next().ok_or("--path needs a value")?.clone());
+            }
+            "--selector" => {
+                selector = Some(iter.next().ok_or("--selector needs a value")?.clone());
+            }
+            "--full-page" => full_page = true,
             other if other.starts_with('-') => return Err(format!("unknown flag `{other}`")),
             other => positional.push(other),
         }
@@ -168,6 +203,64 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
             admin: admin.ok_or("agent role needs --admin on|off")?,
         },
         ["skill"] => Request::Skill,
+        ["browser", "new"] => Request::BrowserNew { name, client, url },
+        ["browser", "remove", target] => Request::BrowserRemove {
+            target: (*target).to_owned(),
+        },
+        ["browser", "clients"] => Request::BrowserClients,
+        ["browser", "doctor"] => Request::BrowserDoctor,
+        ["browser", "goto", target, url] => Request::BrowserGoto {
+            target: (*target).to_owned(),
+            url: (*url).to_owned(),
+        },
+        ["browser", "client", target, client] => Request::BrowserClient {
+            target: (*target).to_owned(),
+            client: (*client).to_owned(),
+        },
+        ["browser", "click", target] => {
+            if x.is_some() != y.is_some() {
+                return Err("browser click needs both --x and --y".to_owned());
+            }
+            if x.is_none() && selector.is_none() {
+                return Err("browser click needs --x/--y or --selector".to_owned());
+            }
+            Request::BrowserClick {
+                target: (*target).to_owned(),
+                x,
+                y,
+                selector,
+            }
+        }
+        ["browser", "scroll", target] => Request::BrowserScroll {
+            target: (*target).to_owned(),
+            x,
+            y,
+            dx: dx.unwrap_or(0.0),
+            dy: dy.ok_or("browser scroll needs --dy")?,
+        },
+        ["browser", "type", target, text] => Request::BrowserType {
+            target: (*target).to_owned(),
+            selector,
+            text: (*text).to_owned(),
+        },
+        ["browser", "key", target, key] => Request::BrowserKey {
+            target: (*target).to_owned(),
+            key: (*key).to_owned(),
+        },
+        ["browser", "screenshot", target] => Request::BrowserScreenshot {
+            target: (*target).to_owned(),
+            path,
+            full_page,
+        },
+        ["browser", "state", target] => Request::BrowserState {
+            target: (*target).to_owned(),
+        },
+        ["browser", "back", target] => Request::BrowserBack {
+            target: (*target).to_owned(),
+        },
+        ["browser", "reload", target] => Request::BrowserReload {
+            target: (*target).to_owned(),
+        },
         _ => {
             return Err(format!(
                 "unknown or incomplete command: {}",
@@ -189,14 +282,96 @@ fn parse_number_str(value: &str, label: &str) -> Result<u32, String> {
         .map_err(|_| format!("{label} must be a non-negative integer, got `{value}`"))
 }
 
+fn parse_float(value: Option<&String>, flag: &str) -> Result<f64, String> {
+    let value = value.ok_or_else(|| format!("{flag} needs a number"))?;
+    parse_float_str(value, flag)
+}
+
+fn parse_float_str(value: &str, label: &str) -> Result<f64, String> {
+    value
+        .parse()
+        .map_err(|_| format!("{label} must be a number, got '{value}'"))
+}
+
+/// Make a relative screenshot path absolute against the agent's working
+/// directory, so the host writes the file where the caller expects it.
+fn absolutize_screenshot_path(request: Request) -> Result<Request, String> {
+    match request {
+        Request::BrowserScreenshot {
+            target,
+            path: Some(path),
+            full_page,
+        } => {
+            let path = std::path::Path::new(&path);
+            let path = if path.is_absolute() {
+                path.to_owned()
+            } else {
+                env::current_dir()
+                    .map_err(|error| format!("cannot read working directory: {error}"))?
+                    .join(path)
+            };
+            Ok(Request::BrowserScreenshot {
+                target,
+                path: Some(path.to_string_lossy().into_owned()),
+                full_page,
+            })
+        }
+        other => Ok(other),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use auri_protocol::decode_escapes;
 
     fn cli(args: &[&str]) -> Args {
-        let argv: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+        let argv = strs(args);
         parse_args(&argv).unwrap()
+    }
+
+    fn strs(args: &[&str]) -> Vec<String> {
+        args.iter().map(|arg| (*arg).to_owned()).collect()
+    }
+
+    #[test]
+    fn parses_browser_verbs_and_flags() {
+        assert_eq!(
+            cli(&["browser", "new", "--client", "pixel-8", "--url", "example.com", "--name", "Docs"]),
+            Args {
+                json: false,
+                request: Request::BrowserNew {
+                    name: Some("Docs".into()),
+                    client: Some("pixel-8".into()),
+                    url: Some("example.com".into()),
+                },
+            }
+        );
+        assert_eq!(
+            cli(&["browser", "click", "9", "--x", "12.5", "--y", "30"]).request,
+            Request::BrowserClick { target: "9".into(), x: Some(12.5), y: Some(30.0), selector: None }
+        );
+        assert_eq!(
+            cli(&["browser", "scroll", "9", "--dy", "-600"]).request,
+            Request::BrowserScroll { target: "9".into(), x: None, y: None, dx: 0.0, dy: -600.0 }
+        );
+        assert!(parse_args(&strs(&["browser", "click", "9"])).is_err());
+        assert!(parse_args(&strs(&["browser", "scroll", "9"])).is_err());
+    }
+
+    #[test]
+    fn screenshot_paths_are_absolutized_before_sending() {
+        let request = Request::BrowserScreenshot {
+            target: "9".into(),
+            path: Some("shot.png".into()),
+            full_page: false,
+        };
+        let Request::BrowserScreenshot { path: Some(path), .. } =
+            absolutize_screenshot_path(request).unwrap()
+        else {
+            panic!("screenshot path disappeared");
+        };
+        assert!(std::path::Path::new(&path).is_absolute(), "{path}");
     }
 
     #[test]
