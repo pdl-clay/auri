@@ -21,8 +21,9 @@ use gpui_component::{
     switch::Switch,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
-use canvas_types::{AgentIcon, AgentKind, AgentState, AgentView, CardBounds, Connection, ConnectionTarget, NoteState, ProxyPlacement, TerminalId, TerminalState, WorkspaceColor, WorkspaceIcon, WorkspaceId, WorkspaceState, WorkspaceStore};
+use canvas_types::{AgentIcon, AgentKind, AgentState, AgentView, BrowserState, CardBounds, Connection, ConnectionTarget, NoteState, ProxyPlacement, TerminalId, TerminalState, WorkspaceColor, WorkspaceIcon, WorkspaceId, WorkspaceState, WorkspaceStore};
 
+use crate::browser::{self, BrowserClient};
 use crate::browser_card::BrowserCard;
 use crate::card::{TerminalCard, scroll_delta, terminal_grid, write_shared, SharedPtyWriter};
 use crate::chat::{CanvasMention, MentionKind, omp_breadcrumb_dir, read_omp_breadcrumb, terminal_session_key};
@@ -317,6 +318,13 @@ fn connection_end(
                     terminal.title.clone()
                 };
                 ConnectionEnd { name, color: COLOR_SELECTION, icon: "terminal.svg" }
+            } else if let Some(browser) = workspace.canvas.browser(id) {
+                let name = if browser.name.trim().is_empty() {
+                    format!("Navegador {id}")
+                } else {
+                    browser.name.clone()
+                };
+                ConnectionEnd { name, color: COLOR_SELECTION, icon: "globe.svg" }
             } else {
                 ConnectionEnd { name: format!("Cartão {id}"), color: COLOR_MUTED, icon: "folder.svg" }
             }
@@ -889,6 +897,12 @@ fn connection_bounds(workspace: &WorkspaceState, target: ConnectionTarget) -> Op
                     .iter()
                     .find(|terminal| terminal.id == id)
                     .and_then(|terminal| terminal.bounds)
+            })
+            .or_else(|| {
+                workspace
+                    .canvas
+                    .browser(id)
+                    .map(|browser| browser.bounds)
             }),
         ConnectionTarget::Note(id) => workspace
             .canvas
@@ -909,10 +923,17 @@ fn live_connection_bounds(
     match target {
         ConnectionTarget::Card(id) => canvas
             .cards
-            .get(&workspace_id)?
-            .iter()
-            .find(|(card_id, _)| *card_id == id)
-            .map(|(_, card)| card_bounds(&card.read(cx).bounds())),
+            .get(&workspace_id)
+            .and_then(|group| group.iter().find(|(card_id, _)| *card_id == id))
+            .map(|(_, card)| card_bounds(&card.read(cx).bounds()))
+            .or_else(|| {
+                canvas
+                    .browsers
+                    .get(&workspace_id)?
+                    .iter()
+                    .find(|(card_id, _)| *card_id == id)
+                    .map(|(_, card)| card_bounds(&card.read(cx).bounds()))
+            }),
         ConnectionTarget::Note(id) => canvas
             .notes
             .get(&workspace_id)?
@@ -1038,6 +1059,7 @@ enum CardKind {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Effect {
     SpawnCard { workspace: WorkspaceId, id: TerminalId, kind: CardKind, command: Option<String> },
+    SpawnBrowser { workspace: WorkspaceId, id: TerminalId },
     RemoveCard { workspace: WorkspaceId, id: TerminalId },
     SpawnNote { workspace: WorkspaceId, id: u64, text: String },
     NoteText { workspace: WorkspaceId, id: u64, text: String },
@@ -1093,12 +1115,33 @@ fn workspace_root(store: &WorkspaceStore, id: WorkspaceId) -> Result<PathBuf, St
 }
 
 fn next_card_bounds(workspace: &WorkspaceState) -> CardBounds {
-    let index = workspace.canvas.terminals().len() + workspace.canvas.agents().len();
+    let index = workspace.canvas.terminals().len()
+        + workspace.canvas.agents().len()
+        + workspace.canvas.browsers().len();
     CardBounds {
         x: SPACE_PANEL + index as f32 * (CARD_WIDTH + CARD_GAP),
         y: SPACE_PANEL,
         width: CARD_WIDTH,
         height: CARD_HEIGHT,
+    }
+}
+
+/// A browser opens at the card row's next slot; touch profiles use their
+/// narrower phone/tablet frame while desktop profiles get the wide one.
+fn next_browser_bounds(workspace: &WorkspaceState, client: &BrowserClient) -> CardBounds {
+    let index = workspace.canvas.terminals().len()
+        + workspace.canvas.agents().len()
+        + workspace.canvas.browsers().len();
+    let (width, height) = if client.mobile {
+        (BROWSER_MOBILE_WIDTH, BROWSER_MOBILE_HEIGHT)
+    } else {
+        (BROWSER_DESKTOP_WIDTH, BROWSER_DESKTOP_HEIGHT)
+    };
+    CardBounds {
+        x: SPACE_PANEL + index as f32 * (width + CARD_GAP),
+        y: SPACE_PANEL,
+        width,
+        height,
     }
 }
 
@@ -1176,6 +1219,16 @@ fn dispatch(
             for terminal in workspace.canvas.terminals() {
                 if visible(workspace_id, ConnectionTarget::Card(terminal.id)) {
                     lines.push(format!("terminal {} {}", terminal.id, terminal.title));
+                }
+            }
+            // Browsers are local to the canvas that owns them; unlike a peer's
+            // cards they are not addressable from another workspace.
+            for browser in workspace.canvas.browsers() {
+                if visible(workspace_id, ConnectionTarget::Card(browser.id)) {
+                    lines.push(format!(
+                        "browser {} {} {}",
+                        browser.id, browser.name, browser.client
+                    ));
                 }
             }
             for note in workspace.canvas.notes() {
@@ -1433,11 +1486,52 @@ fn dispatch(
                 true,
             )
         }
-        // Temporary compile bridge: browser runtime lands in a later task.
+        // Browser runtime verbs land in the next task; creating and removing
+        // the card is all this canvas owns today.
+        Request::BrowserNew { name, client, url } => {
+            let client = match client {
+                Some(id) => match browser::client_by_id(&id) {
+                    Some(client) => client,
+                    None => return refused("unknown_client"),
+                },
+                None => browser::resolve_client("desktop"),
+            };
+            let name = name
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| "Navegador".into());
+            let url = url
+                .and_then(|value| browser::normalize_url(&value).ok())
+                .unwrap_or_else(|| "about:blank".into());
+            let ws = store.workspace_mut(workspace_id).expect("workspace just checked");
+            let bounds = next_browser_bounds(ws, client);
+            let browser = ws.canvas.add_browser(name, url, client.id.to_string(), bounds);
+            ws.canvas.connect(caller, ConnectionTarget::Card(browser.id));
+            outcome(
+                Response::Ok(format!("browser {}", browser.id)),
+                vec![Effect::SpawnBrowser {
+                    workspace: workspace_id,
+                    id: browser.id,
+                }],
+                true,
+            )
+        }
+        Request::BrowserRemove { target } => {
+            let Some(id) = Canvas::resolve_browser_target(workspace, &target) else {
+                return refused("unknown_target");
+            };
+            if !store.remove_card(workspace_id, id) {
+                return refused("card_not_found");
+            }
+            registry.revoke_agent(workspace_id, id);
+            outcome(
+                Response::Ok(String::new()),
+                vec![Effect::RemoveCard { workspace: workspace_id, id }],
+                true,
+            )
+        }
         Request::BrowserClients
         | Request::BrowserDoctor
-        | Request::BrowserNew { .. }
-        | Request::BrowserRemove { .. }
         | Request::BrowserGoto { .. }
         | Request::BrowserClient { .. }
         | Request::BrowserClick { .. }
@@ -1626,16 +1720,19 @@ fn write_agent_edits(menu: &AgentMenu, workspace: &mut WorkspaceState) -> Option
 enum AddOption {
     Agent,
     Terminal,
+    Browser,
     Note,
 }
 
-const ADD_OPTIONS: [AddOption; 3] = [AddOption::Agent, AddOption::Terminal, AddOption::Note];
+const ADD_OPTIONS: [AddOption; 4] =
+    [AddOption::Agent, AddOption::Terminal, AddOption::Browser, AddOption::Note];
 
 impl AddOption {
     fn label(self) -> &'static str {
         match self {
             Self::Agent => "Agente",
             Self::Terminal => "Terminal",
+            Self::Browser => "Navegador",
             Self::Note => "Bloco de texto",
         }
     }
@@ -1644,6 +1741,7 @@ impl AddOption {
         match self {
             Self::Agent => agent_icon_path(AgentIcon::Omp),
             Self::Terminal => "terminal.svg",
+            Self::Browser => "globe.svg",
             Self::Note => "note.svg",
         }
     }
@@ -1805,6 +1903,7 @@ struct WorkspaceLayout {
     terminals: Vec<TerminalState>,
     notes: Vec<NoteState>,
     agents: Vec<AgentState>,
+    browsers: Vec<BrowserState>,
 }
 
 /// Select a workspace and clear its unloaded flag, returning the saved layout
@@ -1833,6 +1932,7 @@ fn begin_workspace_load(
         terminals: workspace.canvas.terminals().to_vec(),
         notes: workspace.canvas.notes().to_vec(),
         agents: workspace.canvas.agents().to_vec(),
+        browsers: workspace.canvas.browsers().to_vec(),
     })
 }
 
@@ -2048,8 +2148,31 @@ impl Canvas {
                         .find(|terminal| terminal.title == name_or_id)
                         .map(|terminal| terminal.id)
                 })
+                .or_else(|| {
+                    workspace
+                        .canvas
+                        .browsers()
+                        .iter()
+                        .find(|browser| browser.name == name_or_id)
+                        .map(|browser| browser.id)
+                })
         });
         id.map(ConnectionTarget::Card)
+    }
+
+    /// Resolve `auri browser remove`'s address to a browser only. A number
+    /// naming a terminal or agent is not a browser and must never be removed
+    /// by the browser verb.
+    pub fn resolve_browser_target(workspace: &WorkspaceState, name_or_id: &str) -> Option<TerminalId> {
+        if let Ok(id) = name_or_id.parse::<TerminalId>() {
+            return workspace.canvas.browser(id).map(|browser| browser.id);
+        }
+        workspace
+            .canvas
+            .browsers()
+            .iter()
+            .find(|browser| browser.name == name_or_id)
+            .map(|browser| browser.id)
     }
 
     /// Directly connected endpoints for the chat's `@` picker.
@@ -2161,6 +2284,9 @@ impl Canvas {
             for effect in &result.effects {
                 let target = match effect {
                     Effect::SpawnCard { id, .. } => Some((workspace_id, ConnectionTarget::Card(*id))),
+                    Effect::SpawnBrowser { id, .. } => {
+                        Some((workspace_id, ConnectionTarget::Card(*id)))
+                    }
                     Effect::SpawnNote { id, .. } | Effect::NoteText { id, .. } => {
                         Some((workspace_id, ConnectionTarget::Note(*id)))
                     }
@@ -2253,9 +2379,15 @@ impl Canvas {
             Effect::SpawnCard { workspace, id, kind, command } => {
                 self.spawn_cli_card(workspace, id, kind, command, cx)
             }
+            Effect::SpawnBrowser { workspace, id } => {
+                self.spawn_browser_card(workspace, id, cx)
+            }
             Effect::RemoveCard { workspace, id } => {
                 if let Some(cards) = self.cards.get_mut(&workspace) {
                     cards.retain(|(card_id, _)| *card_id != id);
+                }
+                if let Some(card) = self.take_browser_entity(workspace, id) {
+                    self.drop_browser_entity(card, cx);
                 }
                 self.sync_card_selection(workspace, cx);
                 Ok(())
@@ -2509,6 +2641,50 @@ impl Canvas {
         Ok(())
     }
 
+    /// Create the live browser entity for a persisted card. The card starts
+    /// its own worker, so nothing here touches Chromium on the UI thread.
+    pub fn spawn_browser_card(
+        &mut self,
+        workspace: WorkspaceId,
+        id: TerminalId,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let state = self
+            .store
+            .workspaces()
+            .iter()
+            .find(|item| item.id == workspace)
+            .and_then(|item| item.canvas.browser(id))
+            .cloned()
+            .ok_or_else(|| "card_not_found".to_owned())?;
+        let bounds = pixel_bounds(state.bounds);
+        let canvas = cx.weak_entity();
+        let card = cx.new(|cx| BrowserCard::new(id, workspace, bounds, canvas, &state, cx));
+        let (zoom, offset_x, offset_y) = (self.zoom, self.offset_x, self.offset_y);
+        card.update(cx, |card, cx| card.set_view(zoom, offset_x, offset_y, cx));
+        self.browsers.entry(workspace).or_default().push((id, card));
+        self.sync_card_selection(workspace, cx);
+        Ok(())
+    }
+
+    /// Remove a live browser from one workspace and release its texture. The
+    /// entity is dropped after the deferred update, which ends its session.
+    fn take_browser_entity(
+        &mut self,
+        workspace: WorkspaceId,
+        id: TerminalId,
+    ) -> Option<Entity<BrowserCard>> {
+        let group = self.browsers.get_mut(&workspace)?;
+        let index = group.iter().position(|(card_id, _)| *card_id == id)?;
+        Some(group.remove(index).1)
+    }
+
+    /// `drop_texture` re-enters an entity that may be the one dispatching the
+    /// current click, so it runs after the in-flight update finishes.
+    fn drop_browser_entity(&self, card: Entity<BrowserCard>, cx: &mut Context<Self>) {
+        cx.defer(move |cx| card.update(cx, |card, cx| card.drop_texture(cx)));
+    }
+
     /// Own the host socket for the canvas' lifetime; dropping it stops the
     /// listener and unlinks the socket.
     pub fn set_listener(&mut self, listener: crate::HostListener) {
@@ -2690,10 +2866,13 @@ impl Canvas {
                     self.registry.revoke_workspace(id);
                     let dropped = self.cards.remove(&id).unwrap_or_default();
                     let dropped_notes = self.notes.remove(&id).unwrap_or_default();
+                    let dropped_browsers = self.browsers.remove(&id).unwrap_or_default();
                     self.finish_store_change(cx);
-                    // Dropping these entities ends every PTY in the workspace.
+                    // Dropping these entities ends every PTY and Chromium in
+                    // the workspace.
                     drop(dropped);
                     drop(dropped_notes);
+                    drop(dropped_browsers);
                 }
             }
             DrawerAction::Delete(id) => {
@@ -2702,10 +2881,13 @@ impl Canvas {
                 if let Some((_, dropped)) = remove_workspace(&mut self.store, &mut self.cards, id) {
                     self.registry.revoke_workspace(id);
                     let dropped_notes = self.notes.remove(&id).unwrap_or_default();
+                    let dropped_browsers = self.browsers.remove(&id).unwrap_or_default();
                     self.finish_store_change(cx);
-                    // Dropping the card handles terminates that workspace's shells.
+                    // Dropping the card handles terminates that workspace's
+                    // shells and closes its browsers.
                     drop(dropped);
                     drop(dropped_notes);
+                    drop(dropped_browsers);
                 }
             }
             DrawerAction::Select(id) => {
@@ -2821,6 +3003,7 @@ impl Canvas {
         self.registry.clear();
         self.cards.clear();
         self.notes.clear();
+        self.browsers.clear();
         self.error = None;
         self.persist_store(cx);
         self.sync_drawer(cx);
@@ -2872,12 +3055,20 @@ impl Canvas {
             .values()
             .flat_map(|group| group.iter().map(|(_, note)| note.clone()))
             .collect();
+        let browsers: Vec<Entity<BrowserCard>> = self
+            .browsers
+            .values()
+            .flat_map(|group| group.iter().map(|(_, card)| card.clone()))
+            .collect();
         cx.defer(move |cx| {
             for card in cards {
                 card.update(cx, |card, cx| card.set_view(zoom, offset_x, offset_y, cx));
             }
             for note in notes {
                 note.update(cx, |note, cx| note.set_view(zoom, offset_x, offset_y, cx));
+            }
+            for card in browsers {
+                card.update(cx, |card, cx| card.set_view(zoom, offset_x, offset_y, cx));
             }
         });
         cx.notify();
@@ -3035,6 +3226,7 @@ impl Canvas {
         let source_workspace = self.connect_source_workspace();
         let cards = self.cards.clone();
         let notes = self.notes.clone();
+        let browsers = self.browsers.clone();
         cx.defer(move |cx| {
             for (workspace_id, group) in cards {
                 for (id, card) in group {
@@ -3048,6 +3240,13 @@ impl Canvas {
                     let is_source =
                         source == Some(ConnectionTarget::Note(id)) && Some(workspace_id) == source_workspace;
                     note.update(cx, |note, cx| note.set_connect_mode(connecting, is_source, cx))
+                }
+            }
+            for (workspace_id, group) in browsers {
+                for (id, card) in group {
+                    let is_source =
+                        source == Some(ConnectionTarget::Card(id)) && Some(workspace_id) == source_workspace;
+                    card.update(cx, |card, cx| card.set_connect_mode(connecting, is_source, cx))
                 }
             }
         });
@@ -3235,11 +3434,18 @@ impl Canvas {
                 && y <= top + f32::from(bounds.size.height) * zoom
         };
         let target = self.store.active().and_then(|workspace_id| {
-            self.notes
+            self.browsers
                 .get(&workspace_id)
-                .and_then(|notes| {
-                    notes.iter().rev().find_map(|(id, note)| {
-                        contains(&note.read(cx).bounds()).then_some(ConnectionTarget::Note(*id))
+                .and_then(|browsers| {
+                    browsers.iter().rev().find_map(|(id, card)| {
+                        contains(&card.read(cx).bounds()).then_some(ConnectionTarget::Card(*id))
+                    })
+                })
+                .or_else(|| {
+                    self.notes.get(&workspace_id).and_then(|notes| {
+                        notes.iter().rev().find_map(|(id, note)| {
+                            contains(&note.read(cx).bounds()).then_some(ConnectionTarget::Note(*id))
+                        })
                     })
                 })
                 .or_else(|| {
@@ -3343,6 +3549,72 @@ impl Canvas {
         self.spawn_terminal(None, window, cx);
     }
 
+    /// Create a browser card immediately: the menu has no placement step.
+    pub fn add_browser(&mut self, cx: &mut Context<Self>) {
+        self.clear_note_selection(cx);
+        self.placing = false;
+        self.placing_text = false;
+        self.pending_agent = None;
+        self.menu.close();
+        self.agent_menu = None;
+        self.custom_dialog = None;
+        self.cancel_connect(cx);
+        let Some(workspace_id) = self.store.active() else {
+            self.error = Some(SpawnTargetError::NoWorkspace.message());
+            cx.notify();
+            return;
+        };
+        let client = browser::resolve_client("desktop");
+        let id = {
+            let Some(workspace) = self.store.workspace_mut(workspace_id) else {
+                self.error = Some(SpawnTargetError::NoWorkspace.message());
+                cx.notify();
+                return;
+            };
+            let bounds = next_browser_bounds(workspace, client);
+            let browser = workspace.canvas.add_browser(
+                "Navegador".into(),
+                "about:blank".into(),
+                client.id.to_string(),
+                bounds,
+            );
+            workspace.mark_loaded();
+            browser.id
+        };
+        self.error = None;
+        if let Err(error) = self.spawn_browser_card(workspace_id, id, cx) {
+            self.error = Some(error);
+        }
+        self.finish_store_change(cx);
+    }
+
+    /// Rightmost live card in the row, so a new terminal or agent lands beside
+    /// a browser as well as beside another terminal or agent.
+    fn last_card_bounds(&self, workspace_id: WorkspaceId, cx: &App) -> Option<Bounds<Pixels>> {
+        let card = self
+            .cards
+            .get(&workspace_id)
+            .and_then(|group| group.last())
+            .map(|(_, card)| card.read(cx).bounds());
+        let browser = self
+            .browsers
+            .get(&workspace_id)
+            .and_then(|group| group.last())
+            .map(|(_, card)| card.read(cx).bounds());
+        match (card, browser) {
+            (Some(card), Some(browser)) => Some(
+                if f32::from(browser.origin.x) > f32::from(card.origin.x) {
+                    browser
+                } else {
+                    card
+                },
+            ),
+            (Some(card), None) => Some(card),
+            (None, Some(browser)) => Some(browser),
+            (None, None) => None,
+        }
+    }
+
     fn spawn_terminal(
         &mut self,
         origin: Option<Point<Pixels>>,
@@ -3359,10 +3631,8 @@ impl Canvas {
             }
         };
         let origin = origin.unwrap_or_else(|| {
-            self.cards
-                .get(&workspace_id)
-                .and_then(|cards| cards.last())
-                .map(|(_, card)| adjacent_origin(card.read(cx).bounds()))
+            self.last_card_bounds(workspace_id, cx)
+                .map(adjacent_origin)
                 .unwrap_or_else(|| Point::new(px(16.0), px(16.0)))
         });
         let bounds = Bounds::new(origin, Size::new(px(CARD_WIDTH), px(CARD_HEIGHT)));
@@ -3419,11 +3689,10 @@ impl Canvas {
     ) {
         self.clear_note_selection(cx);
         let (name, command, icon) = self.agent_details(kind);
+        let active = self.store.active().unwrap_or_default();
         let origin = origin.unwrap_or_else(|| {
-            self.cards
-                .get(&self.store.active().unwrap_or_default())
-                .and_then(|cards| cards.last())
-                .map(|(_, card)| adjacent_origin(card.read(cx).bounds()))
+            self.last_card_bounds(active, cx)
+                .map(adjacent_origin)
                 .unwrap_or_else(|| Point::new(px(SPACE_PANEL), px(SPACE_PANEL)))
         });
         let bounds = Bounds::new(origin, Size::new(px(CARD_WIDTH), px(CARD_HEIGHT)));
@@ -3843,9 +4112,18 @@ impl Canvas {
         {
             self.agent_menu = None;
         }
-        if remove_terminal_state(&mut self.store, &mut self.cards, workspace_id, id) {
+        let removed = remove_terminal_state(&mut self.store, &mut self.cards, workspace_id, id);
+        let browser_removed = match self.take_browser_entity(workspace_id, id) {
+            Some(card) => {
+                self.drop_browser_entity(card, cx);
+                true
+            }
+            None => false,
+        };
+        if removed || browser_removed {
             self.registry.revoke_agent(workspace_id, id);
         }
+        self.sync_card_selection(workspace_id, cx);
         self.finish_store_change(cx);
     }
 
@@ -3932,6 +4210,7 @@ impl Canvas {
         self.selected_note.select(workspace_id, id);
         let store = self.store.clone();
         let cards = self.cards.get(&workspace_id).cloned().unwrap_or_default();
+        let browsers = self.browsers.get(&workspace_id).cloned().unwrap_or_default();
         cx.defer(move |cx| {
             let selected = store
                 .workspaces()
@@ -3939,6 +4218,9 @@ impl Canvas {
                 .find(|workspace| workspace.id == workspace_id)
                 .and_then(|workspace| workspace.canvas.selected());
             for (card_id, card) in cards {
+                card.update(cx, |card, cx| card.set_selected(Some(card_id) == selected, cx));
+            }
+            for (card_id, card) in browsers {
                 card.update(cx, |card, cx| card.set_selected(Some(card_id) == selected, cx));
             }
         });
@@ -3956,6 +4238,11 @@ impl Canvas {
             .and_then(|workspace| workspace.canvas.selected());
         if let Some(cards) = self.cards.get(&workspace_id) {
             for (id, card) in cards {
+                card.update(cx, |card, cx| card.set_selected(Some(*id) == selected, cx));
+            }
+        }
+        if let Some(browsers) = self.browsers.get(&workspace_id) {
+            for (id, card) in browsers {
                 card.update(cx, |card, cx| card.set_selected(Some(*id) == selected, cx));
             }
         }
@@ -3978,6 +4265,7 @@ impl Canvas {
         // painted flags once the current dispatch has finished.
         let store = self.store.clone();
         let cards = self.cards.get(&workspace_id).cloned().unwrap_or_default();
+        let browsers = self.browsers.get(&workspace_id).cloned().unwrap_or_default();
         cx.defer(move |cx| {
             let selected = store
                 .workspaces()
@@ -3985,6 +4273,9 @@ impl Canvas {
                 .find(|workspace| workspace.id == workspace_id)
                 .and_then(|workspace| workspace.canvas.selected());
             for (card_id, card) in cards {
+                card.update(cx, |card, cx| card.set_selected(Some(card_id) == selected, cx));
+            }
+            for (card_id, card) in browsers {
                 card.update(cx, |card, cx| card.set_selected(Some(card_id) == selected, cx));
             }
         });
@@ -4286,7 +4577,7 @@ impl Canvas {
         canvas: WeakEntity<Self>,
         activate: bool,
     ) -> Result<(), String> {
-        let Some(WorkspaceLayout { root, root_ok, terminals, notes, mut agents }) =
+        let Some(WorkspaceLayout { root, root_ok, terminals, notes, mut agents, browsers }) =
             begin_workspace_load(&mut self.store, id, activate)
         else {
             return Ok(());
@@ -4316,15 +4607,18 @@ impl Canvas {
         // An unloaded workspace has no live cards; drop any stale entities.
         let dropped = self.cards.remove(&id).unwrap_or_default();
         let dropped_notes = self.notes.remove(&id).unwrap_or_default();
+        let dropped_browsers = self.browsers.remove(&id).unwrap_or_default();
         drop(dropped);
         drop(dropped_notes);
+        drop(dropped_browsers);
 
         let (zoom, offset_x, offset_y) = (self.zoom, self.offset_x, self.offset_y);
         let ids = terminals
             .iter()
             .map(|terminal| terminal.id)
             .chain(notes.iter().map(|note| note.id))
-            .chain(agents.iter().map(|agent| agent.id));
+            .chain(agents.iter().map(|agent| agent.id))
+            .chain(browsers.iter().map(|browser| browser.id));
         if let Some(workspace) = self.store.workspace_mut(id) {
             for saved_id in ids {
                 workspace.canvas.reserve_id_above(saved_id);
@@ -4447,6 +4741,20 @@ impl Canvas {
             });
             note_entity.update(cx, |note, cx| note.set_view(zoom, offset_x, offset_y, cx));
             self.notes.entry(id).or_default().push((note.id, note_entity));
+        }
+
+        // Browsers are created directly rather than through
+        // `spawn_browser_card`, which needs `Context<Canvas>`; this rebuild
+        // runs on `&mut App` like the terminal and agent loops above.
+        for browser in browsers {
+            let bounds = pixel_bounds(browser.bounds);
+            let card_id = browser.id;
+            let weak = canvas.clone();
+            let card = cx.new(move |cx| {
+                BrowserCard::new(card_id, id, bounds, weak, &browser, cx)
+            });
+            card.update(cx, |card, cx| card.set_view(zoom, offset_x, offset_y, cx));
+            self.browsers.entry(id).or_default().push((card_id, card));
         }
 
         Ok(())
@@ -5006,6 +5314,13 @@ impl Render for Canvas {
                             bounds: note.bounds,
                             color: COLOR_NOTE_BG,
                             selected: false,
+                        });
+                    }
+                    for browser in workspace.canvas.browsers() {
+                        items.push(MinimapItem {
+                            bounds: browser.bounds,
+                            color: COLOR_SELECTION,
+                            selected: selected == Some(browser.id),
                         });
                     }
                     items
@@ -6003,6 +6318,7 @@ impl Render for Canvas {
                                                                 cx.notify();
                                                             }
                                                             AddOption::Terminal => this.begin_placement(cx),
+                                                            AddOption::Browser => this.add_browser(cx),
                                                             AddOption::Note => this.begin_text_placement(cx),
                                                         }),
                                                     )
@@ -6595,9 +6911,10 @@ mod tests {
     #[test]
     fn add_submenu_lists_agent_before_terminal_and_note() {
         let labels: Vec<_> = ADD_OPTIONS.into_iter().map(AddOption::label).collect();
-        assert_eq!(labels, ["Agente", "Terminal", "Bloco de texto"]);
+        assert_eq!(labels, ["Agente", "Terminal", "Navegador", "Bloco de texto"]);
         assert_eq!(ADD_OPTIONS[0], AddOption::Agent);
         assert_eq!(ADD_OPTIONS[0].icon(), "agent-omp.svg");
+        assert_eq!(AddOption::Browser.icon(), "globe.svg");
     }
 
     #[test]
@@ -7492,6 +7809,137 @@ mod dispatch_tests {
             Effect::SpawnCard { id: spawned, kind: CardKind::Agent(_), .. } if *spawned == id
         )));
         assert!(harness.store.custom_agents().iter().any(|custom| custom.command == "pi"));
+    }
+
+    #[test]
+    fn admin_creates_a_browser_card_connected_and_normal_is_refused() {
+        let mut admin = harness(true, false);
+        let DispatchOutcome { response, effects, changed } = run(
+            &mut admin,
+            Request::BrowserNew {
+                name: Some("Docs".into()),
+                client: Some("pixel-8".into()),
+                url: Some("https://a.test".into()),
+            },
+        );
+        let Response::Ok(text) = &response else { panic!("{response:?}") };
+        assert!(changed);
+        let id: TerminalId = text.strip_prefix("browser ").unwrap().parse().unwrap();
+        let workspace = admin.store.workspaces().iter().find(|item| item.id == admin.workspace).unwrap();
+        assert_eq!(workspace.canvas.browser(id).unwrap().client, "pixel-8");
+        assert!(workspace.canvas.connected(admin.workspace, admin.caller, ConnectionTarget::Card(id)));
+        assert!(matches!(effects.as_slice(), [Effect::SpawnBrowser { id: spawned, .. }] if *spawned == id));
+
+        let mut normal = harness(false, false);
+        let refused = run(
+            &mut normal,
+            Request::BrowserNew { name: None, client: None, url: None },
+        );
+        assert_eq!(refused.response, Response::Err("permission_denied".into()));
+    }
+
+    #[test]
+    fn browser_new_defaults_and_unknown_client() {
+        let mut admin = harness(true, false);
+        let DispatchOutcome { response, .. } = run(
+            &mut admin,
+            Request::BrowserNew { name: None, client: None, url: None },
+        );
+        let Response::Ok(text) = &response else { panic!("{response:?}") };
+        let id: TerminalId = text.strip_prefix("browser ").unwrap().parse().unwrap();
+        let workspace = admin.store.workspaces().iter().find(|item| item.id == admin.workspace).unwrap();
+        let browser = workspace.canvas.browser(id).unwrap();
+        assert_eq!(browser.name, "Navegador");
+        assert_eq!(browser.client, "desktop");
+        assert_eq!(browser.url, "about:blank");
+
+        let unknown = run(
+            &mut admin,
+            Request::BrowserNew {
+                name: None,
+                client: Some("fax".into()),
+                url: None,
+            },
+        );
+        assert_eq!(unknown.response, Response::Err("unknown_client".into()));
+    }
+
+    #[test]
+    fn list_prints_a_visible_browser_card() {
+        let mut h = harness(true, false);
+        let _ = run(
+            &mut h,
+            Request::BrowserNew {
+                name: Some("Docs".into()),
+                client: Some("pixel-8".into()),
+                url: Some("https://a.test".into()),
+            },
+        );
+        let DispatchOutcome { response, .. } = run(&mut h, Request::List);
+        let Response::Ok(text) = response else { panic!("{response:?}") };
+        assert!(
+            text.lines().any(|line| line.starts_with("browser ") && line.contains("Docs") && line.contains("pixel-8")),
+            "list output: {text}"
+        );
+    }
+
+    #[test]
+    fn browser_remove_refuses_a_non_browser_target() {
+        let mut admin = harness(true, false);
+        let target = admin.target.to_string();
+        let result = run(&mut admin, Request::BrowserRemove { target });
+        assert_eq!(result.response, Response::Err("unknown_target".into()));
+        assert!(admin
+            .store
+            .workspaces()
+            .iter()
+            .find(|item| item.id == admin.workspace)
+            .unwrap()
+            .canvas
+            .agent(admin.target)
+            .is_some());
+    }
+
+    #[test]
+    fn removing_a_browser_card_drops_edges_and_the_live_entity() {
+        use auro::gpui::TestAppContext;
+
+        let mut store = WorkspaceStore::new();
+        let workspace = store.add("A".into(), WorkspaceIcon::Star, std::env::temp_dir());
+        let browser = store.workspace_mut(workspace.id).unwrap().canvas.add_browser(
+            "Docs".into(), "https://a.test".into(), "desktop".into(), bounds(),
+        );
+        let agent = store.workspace_mut(workspace.id).unwrap().canvas.add_agent(AgentKind::Claude, bounds());
+        store.workspace_mut(workspace.id).unwrap().canvas.connect(agent.id, ConnectionTarget::Card(browser.id));
+        store.workspace_mut(workspace.id).unwrap().mark_loaded();
+
+        let mut cx = TestAppContext::single();
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            gpui_component::theme::Theme::change(gpui_component::theme::ThemeMode::Dark, None, cx);
+        });
+        let (view, vcx) = cx.add_window_view(|window, cx| {
+            Canvas::new(store, LoadOutcome::Fresh, window.window_handle(), None, cx)
+        });
+        vcx.run_until_parked();
+        vcx.update(|_window, cx| {
+            view.update(cx, |canvas, cx| {
+                test_support::mount_unavailable_browser_for_test(canvas, workspace.id, browser.id, cx);
+                canvas.remove(workspace.id, browser.id, cx);
+            });
+        });
+        vcx.run_until_parked();
+        let (stored, edge_count, live) = vcx.update(|_, cx| {
+            let canvas = view.read(cx);
+            (
+                canvas.store.workspaces()[0].canvas.browser(browser.id).is_none(),
+                canvas.store.workspaces()[0].canvas.connections().len(),
+                canvas.browsers.get(&workspace.id).map_or(0, Vec::len),
+            )
+        });
+        assert!(stored, "the persisted card must be gone");
+        assert_eq!(edge_count, 0, "its edges must be gone");
+        assert_eq!(live, 0, "the live entity must be dropped");
     }
 
     #[test]
