@@ -943,6 +943,23 @@ fn action_for_request(store: &WorkspaceStore, workspace: &WorkspaceState, reques
         Request::AgentRole { target, .. } => {
             Action::AgentRole { target: card_target(store, workspace, target) }
         }
+        Request::BrowserClients | Request::BrowserDoctor => Action::List,
+        Request::BrowserNew { .. } => Action::BrowserNew,
+        Request::BrowserRemove { target } => {
+            Action::BrowserRemove { target: card_target(store, workspace, target) }
+        }
+        Request::BrowserGoto { target, .. }
+        | Request::BrowserClient { target, .. }
+        | Request::BrowserClick { target, .. }
+        | Request::BrowserScroll { target, .. }
+        | Request::BrowserType { target, .. }
+        | Request::BrowserKey { target, .. }
+        | Request::BrowserScreenshot { target, .. }
+        | Request::BrowserState { target }
+        | Request::BrowserBack { target }
+        | Request::BrowserReload { target } => {
+            Action::BrowserControl { target: card_target(store, workspace, target) }
+        }
     }
 }
 
@@ -1413,6 +1430,21 @@ fn dispatch(
                 true,
             )
         }
+        // Temporary compile bridge: browser runtime lands in a later task.
+        Request::BrowserClients
+        | Request::BrowserDoctor
+        | Request::BrowserNew { .. }
+        | Request::BrowserRemove { .. }
+        | Request::BrowserGoto { .. }
+        | Request::BrowserClient { .. }
+        | Request::BrowserClick { .. }
+        | Request::BrowserScroll { .. }
+        | Request::BrowserType { .. }
+        | Request::BrowserKey { .. }
+        | Request::BrowserScreenshot { .. }
+        | Request::BrowserState { .. }
+        | Request::BrowserBack { .. }
+        | Request::BrowserReload { .. } => refused("unsupported"),
         // The CLI answers `skill` locally from AURI_SKILL; no host work to do.
         Request::Skill => replied(""),
     }

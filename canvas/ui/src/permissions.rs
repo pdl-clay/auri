@@ -63,6 +63,13 @@ pub enum Action {
     AgentRole {
         target: ConnectionTarget,
     },
+    BrowserNew,
+    BrowserRemove {
+        target: ConnectionTarget,
+    },
+    BrowserControl {
+        target: ConnectionTarget,
+    },
 }
 
 /// Why a request was refused.
@@ -96,7 +103,9 @@ pub fn authorize(
 
     let target = match action {
         Action::List => return Ok(()),
-        Action::Ask { target, .. } | Action::Check { target } => *target,
+        Action::Ask { target, .. }
+        | Action::Check { target }
+        | Action::BrowserControl { target } => *target,
         Action::NoteRead { note } | Action::NoteWrite { note } => ConnectionTarget::Note(*note),
         Action::NoteCreate
         | Action::NoteDelete { .. }
@@ -104,7 +113,9 @@ pub fn authorize(
         | Action::TerminalRemove { .. }
         | Action::AgentNew
         | Action::AgentRemove { .. }
-        | Action::AgentRole { .. } => return Err(Denied::NotAdmin),
+        | Action::AgentRole { .. }
+        | Action::BrowserNew
+        | Action::BrowserRemove { .. } => return Err(Denied::NotAdmin),
     };
 
     if workspace.canvas.connected(workspace.id, principal.id, target) {
@@ -157,7 +168,35 @@ mod tests {
             Action::AgentNew,
             Action::AgentRemove { target },
             Action::AgentRole { target },
+            Action::BrowserNew,
+            Action::BrowserRemove { target },
+            Action::BrowserControl { target },
         ]
+    }
+
+    #[test]
+    fn normal_agent_can_control_a_connected_browser_only() {
+        let mut ws = workspace();
+        let agent = ws.canvas.add_agent(AgentKind::Claude, bounds());
+        let browser = ws.canvas.add_browser("Docs".into(), "https://a.test".into(), "desktop".into(), bounds());
+        let principal = Principal::from(ws.canvas.agent(agent.id).unwrap());
+        let target = ConnectionTarget::Card(browser.id);
+        assert_eq!(authorize(&ws, Some(&principal), &Action::BrowserControl { target }), Err(Denied::NotConnected));
+        assert!(ws.canvas.connect(agent.id, target));
+        assert_eq!(authorize(&ws, Some(&principal), &Action::BrowserControl { target }), Ok(()));
+    }
+
+    #[test]
+    fn only_an_admin_creates_or_removes_browsers() {
+        let mut ws = workspace();
+        let agent = ws.canvas.add_agent(AgentKind::Claude, bounds());
+        let browser = ws.canvas.add_browser("Docs".into(), "https://a.test".into(), "desktop".into(), bounds());
+        let principal = Principal::from(ws.canvas.agent(agent.id).unwrap());
+        assert_eq!(authorize(&ws, Some(&principal), &Action::BrowserNew), Err(Denied::NotAdmin));
+        assert_eq!(authorize(&ws, Some(&principal), &Action::BrowserRemove { target: ConnectionTarget::Card(browser.id) }), Err(Denied::NotAdmin));
+        ws.canvas.set_agent_admin(agent.id, true);
+        let admin = Principal::from(ws.canvas.agent(agent.id).unwrap());
+        assert_eq!(authorize(&ws, Some(&admin), &Action::BrowserNew), Ok(()));
     }
 
     #[test]
