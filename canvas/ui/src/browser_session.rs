@@ -243,7 +243,7 @@ fn worker(
     if let Err(detail) = run(
         client, url, chrome, sandbox, &profile, &events, &commands, &pid,
     ) {
-        let _ = events.send_blocking(BrowserEvent::Unavailable(detail.clone()));
+        let _ = events.force_send(BrowserEvent::Unavailable(detail.clone()));
         drain_commands(&commands, &detail);
     }
     let _ = std::fs::remove_dir_all(&profile);
@@ -320,14 +320,7 @@ fn run(
     // The pump must be the only receiver so the channel closes on teardown.
     drop(raw_tx);
 
-    tab.start_screencast(
-        Some(Page::StartScreencastFormatOption::Jpeg),
-        Some(55),
-        Some(client.width),
-        Some(client.height),
-        Some(2),
-    )
-    .map_err(|error| format!("browser screencast failed: {error:#}"))?;
+    start_screencast(&tab, client)?;
 
     let pump_tab = Arc::clone(&tab);
     let pump_events = events.clone();
@@ -336,10 +329,11 @@ fn run(
         .spawn(move || pump_frames(pump_tab, raw_rx, pump_events))
         .map_err(|error| format!("browser frame pump failed: {error}"))?;
 
-    // The initial snapshot is delivered reliably: the UI waits for it to show
-    // the viewport, so dropping it under a burst of frames would stall it.
+    // The initial snapshot must not be dropped under a burst of frames, and
+    // must never block the worker if the UI stops polling: `force_send`
+    // replaces whatever is queued instead of waiting for room.
     if let Ok(snapshot) = snapshot(&tab, client) {
-        let _ = events.send_blocking(BrowserEvent::Snapshot(snapshot));
+        let _ = events.force_send(BrowserEvent::Snapshot(snapshot));
     }
 
     while let Ok(command) = commands.recv() {
@@ -392,6 +386,18 @@ fn await_url_change(tab: &Tab, before: &str) {
     }
 }
 
+fn start_screencast(tab: &Tab, client: &BrowserClient) -> Result<(), String> {
+    tab.start_screencast(
+        Some(Page::StartScreencastFormatOption::Jpeg),
+        Some(55),
+        Some(client.width),
+        Some(client.height),
+        Some(2),
+    )
+    .map_err(|error| format!("browser screencast failed: {error:#}"))?;
+    Ok(())
+}
+
 fn apply_client(
     tab: &Tab,
     client: &'static BrowserClient,
@@ -421,13 +427,15 @@ fn apply_client(
     })
     .map_err(|error| format!("browser touch emulation failed: {error:#}"))?;
 
-    if client.mobile {
-        tab.call_method(Emulation::SetEmitTouchEventsForMouse {
-            enabled: true,
-            configuration: Some(Emulation::SetEmitTouchEventsForMouseConfigurationOption::Mobile),
-        })
-        .map_err(|error| format!("browser touch mouse failed: {error:#}"))?;
-    }
+    tab.call_method(Emulation::SetEmitTouchEventsForMouse {
+        enabled: client.mobile,
+        configuration: Some(if client.mobile {
+            Emulation::SetEmitTouchEventsForMouseConfigurationOption::Mobile
+        } else {
+            Emulation::SetEmitTouchEventsForMouseConfigurationOption::Desktop
+        }),
+    })
+    .map_err(|error| format!("browser touch mouse failed: {error:#}"))?;
 
     let user_agent = match client.user_agent {
         Some(agent) => agent.to_string(),
@@ -476,6 +484,11 @@ fn handle(
             *client = next;
             tab.reload(true, None)
                 .map_err(|error| format!("reload failed: {error:#}"))?;
+            // The frame cap is fixed when the screencast starts, so a wider
+            // client needs a new one; listener and pump stay as they are.
+            tab.stop_screencast()
+                .map_err(|error| format!("browser screencast stop failed: {error:#}"))?;
+            start_screencast(tab, next)?;
         }
         BrowserOp::Click { x, y } => {
             if client.mobile {
@@ -911,6 +924,41 @@ mod tests {
             std::fs::read(dir.path().join("shot.png")).unwrap()[1..4],
             *b"PNG"
         );
+
+        // Switching to a wider client must resize the viewport and the
+        // screencast frame cap, not just the emulated metrics.
+        session
+            .command(
+                BrowserOp::Client(client_by_id("desktop").unwrap()),
+                Duration::from_secs(3),
+            )
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        let switched = session
+            .command(BrowserOp::State, Duration::from_secs(3))
+            .unwrap();
+        assert!(
+            matches!(switched, BrowserOutcome::State(s) if s.viewport_width == 1440),
+            "client switch must update the viewport"
+        );
+        let desktop_shot = session
+            .command(
+                BrowserOp::Screenshot {
+                    path: dir.path().join("shot-desktop.png"),
+                    full_page: false,
+                },
+                Duration::from_secs(3),
+            )
+            .unwrap();
+        assert!(matches!(
+            desktop_shot,
+            BrowserOutcome::Screenshot {
+                width: 1440,
+                height: 900,
+                ..
+            }
+        ));
+
         let profile = dir.path().join("profile");
         drop(session);
         assert!(
