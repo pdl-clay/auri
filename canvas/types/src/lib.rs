@@ -339,6 +339,17 @@ pub struct TerminalState {
     pub bounds: Option<CardBounds>,
 }
 
+/// Persisted embedded-browser card: its page, its client profile and geometry.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BrowserState {
+    pub id: TerminalId,
+    pub name: String,
+    pub bounds: CardBounds,
+    pub url: String,
+    /// Client profile the page renders with, e.g. `desktop` or a device name.
+    pub client: String,
+}
+
 /// Framework-free canvas state: terminals, the selected terminal and id allocation.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CanvasState {
@@ -348,6 +359,8 @@ pub struct CanvasState {
     notes: Vec<NoteState>,
     #[serde(default)]
     agents: Vec<AgentState>,
+    #[serde(default)]
+    browsers: Vec<BrowserState>,
     #[serde(default)]
     connections: Vec<Connection>,
     /// World-space positions for proxies the user has moved; absent means the
@@ -381,6 +394,7 @@ impl CanvasState {
             terminals: Vec::new(),
             notes: Vec::new(),
             agents: Vec::new(),
+            browsers: Vec::new(),
             connections: Vec::new(),
             proxy_positions: HashMap::new(),
             selected: None,
@@ -616,6 +630,73 @@ impl CanvasState {
             return false;
         }
         agent.bounds = bounds;
+        true
+    }
+
+    /// Allocate a browser card from the shared terminal, note and agent id space.
+    pub fn add_browser(
+        &mut self,
+        name: String,
+        url: String,
+        client: String,
+        bounds: CardBounds,
+    ) -> BrowserState {
+        let id = self.next_id;
+        self.next_id += 1;
+        let browser = BrowserState { id, name, bounds, url, client };
+        self.browsers.push(browser.clone());
+        self.selected = Some(id);
+        browser
+    }
+
+    pub fn remove_browser(&mut self, owner: WorkspaceId, id: TerminalId) -> Option<BrowserState> {
+        let index = self.browsers.iter().position(|browser| browser.id == id)?;
+        let removed = self.browsers.remove(index);
+        self.remove_connections_for(owner, owner, ConnectionTarget::Card(id));
+        if self.selected == Some(id) {
+            self.selected = None;
+        }
+        Some(removed)
+    }
+
+    pub fn browser(&self, id: TerminalId) -> Option<&BrowserState> {
+        self.browsers.iter().find(|browser| browser.id == id)
+    }
+
+    pub fn browsers(&self) -> &[BrowserState] {
+        &self.browsers
+    }
+
+    pub fn set_browser_bounds(&mut self, id: TerminalId, bounds: CardBounds) -> bool {
+        let Some(browser) = self.browsers.iter_mut().find(|browser| browser.id == id) else {
+            return false;
+        };
+        if browser.bounds == bounds {
+            return false;
+        }
+        browser.bounds = bounds;
+        true
+    }
+
+    pub fn set_browser_url(&mut self, id: TerminalId, url: String) -> bool {
+        let Some(browser) = self.browsers.iter_mut().find(|browser| browser.id == id) else {
+            return false;
+        };
+        if browser.url == url {
+            return false;
+        }
+        browser.url = url;
+        true
+    }
+
+    pub fn set_browser_client(&mut self, id: TerminalId, client: String) -> bool {
+        let Some(browser) = self.browsers.iter_mut().find(|browser| browser.id == id) else {
+            return false;
+        };
+        if browser.client == client {
+            return false;
+        }
+        browser.client = client;
         true
     }
 
@@ -938,7 +1019,9 @@ impl WorkspaceStore {
         let Some(owner) = self.workspace_mut(workspace) else {
             return false;
         };
-        let removed = if owner.canvas.agent(id).is_some() {
+        let removed = if owner.canvas.browser(id).is_some() {
+            owner.canvas.remove_browser(workspace, id).is_some()
+        } else if owner.canvas.agent(id).is_some() {
             owner.canvas.remove_agent(workspace, id).is_some()
         } else {
             owner.canvas.remove(workspace, id).is_some()
@@ -1171,6 +1254,66 @@ mod tests {
         assert_eq!(state.remove_note(1, note.id).map(|note| note.text), Some("texto novo".into()));
         assert!(state.notes().is_empty());
         assert_eq!(state.remove_note(1, note.id), None);
+    }
+
+    #[test]
+    fn browser_cards_share_the_id_space_and_drop_edges() {
+        let mut canvas = CanvasState::new();
+        let terminal = canvas.add();
+        let browser = canvas.add_browser(
+            "Docs".into(),
+            "https://example.com".into(),
+            "desktop".into(),
+            CardBounds { x: 0.0, y: 0.0, width: 960.0, height: 640.0 },
+        );
+        assert!(browser.id > terminal.id);
+        assert_eq!(canvas.browser(browser.id).unwrap().client, "desktop");
+        assert!(canvas.connect(terminal.id, ConnectionTarget::Card(browser.id)));
+        assert!(canvas.remove_browser(1, browser.id).is_some());
+        assert!(canvas.browser(browser.id).is_none());
+        assert!(canvas.connections().is_empty());
+        assert_eq!(canvas.selected(), None);
+    }
+
+    #[test]
+    fn old_canvas_json_without_browsers_still_loads() {
+        let json = r#"{"terminals":[],"notes":[],"agents":[],"selected":null,"next_id":1}"#;
+        let state: CanvasState = serde_json::from_str(json).unwrap();
+        assert!(state.browsers().is_empty());
+    }
+
+    #[test]
+    fn browser_cards_round_trip_and_update_fields() {
+        let mut canvas = CanvasState::new();
+        let browser = canvas.add_browser("Docs".into(), "https://a.test".into(), "notebook".into(), CardBounds { x: 1.0, y: 2.0, width: 3.0, height: 4.0 });
+        assert!(canvas.set_browser_url(browser.id, "https://b.test".into()));
+        assert!(canvas.set_browser_client(browser.id, "pixel-8".into()));
+        let restored: CanvasState = serde_json::from_str(&serde_json::to_string(&canvas).unwrap()).unwrap();
+        assert_eq!(restored.browser(browser.id).unwrap().url, "https://b.test");
+        assert_eq!(restored.browser(browser.id).unwrap().client, "pixel-8");
+    }
+
+    #[test]
+    fn remove_card_removes_browser_and_its_edges() {
+        let mut store = WorkspaceStore::new();
+        let workspace = store.add("A".into(), WorkspaceIcon::Star, PathBuf::from("/a"));
+        let bounds = CardBounds { x: 0.0, y: 0.0, width: 10.0, height: 10.0 };
+        let canvas = &mut store.workspace_mut(workspace.id).unwrap().canvas;
+        let terminal = canvas.add();
+        let browser = canvas.add_browser(
+            "Docs".into(),
+            "https://example.com".into(),
+            "desktop".into(),
+            bounds,
+        );
+        assert!(canvas.connect(browser.id, ConnectionTarget::Card(terminal.id)));
+
+        assert!(store.remove_card(workspace.id, browser.id));
+        let canvas = &store.workspace_mut(workspace.id).unwrap().canvas;
+        assert!(canvas.browser(browser.id).is_none());
+        assert!(canvas.terminals().iter().any(|card| card.id == terminal.id));
+        assert!(canvas.connections().is_empty());
+        assert!(!store.remove_card(workspace.id, browser.id));
     }
 
     #[test]
