@@ -2252,3 +2252,75 @@ fn proxy_card_moves_when_dragged() {
     );
 }
 
+
+/// A browser card that could not start must still paint, and must tell the
+/// user what to install instead of showing an empty body.
+#[test]
+fn unavailable_browser_card_renders_the_binary_hint() {
+    use crate::canvas::Canvas;
+    use crate::config::LoadOutcome;
+
+    let mut cx = cross_test_cx();
+    let mut store = WorkspaceStore::new();
+    let workspace = store.add("A".into(), WorkspaceIcon::Star, std::env::temp_dir());
+    let browser = store.workspace_mut(workspace.id).unwrap().canvas.add_browser(
+        "Docs".into(),
+        "https://a.test".into(),
+        "desktop".into(),
+        CardBounds { x: 0.0, y: 0.0, width: 960.0, height: 640.0 },
+    );
+    let (view, vcx) = cx.add_window_view(|window, cx| {
+        Canvas::new(store.clone(), LoadOutcome::Loaded, window.window_handle(), None, cx)
+    });
+    vcx.update(|_window, cx| {
+        view.update(cx, |canvas, cx| {
+            test_support::mount_unavailable_browser_for_test(canvas, workspace.id, browser.id, cx);
+        });
+    });
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds("browser-card").is_some());
+    assert!(vcx.debug_bounds("browser-unavailable").is_some());
+    assert!(vcx.debug_bounds("browser-body").is_some());
+}
+
+/// Each screencast frame replaces the previous texture; the old one must be
+/// released as soon as it is displaced, not left in the sprite atlas forever.
+#[test]
+fn a_new_frame_releases_the_previous_render_image() {
+    use crate::canvas::Canvas;
+    use crate::config::LoadOutcome;
+    use auro::gpui::RenderImage;
+    use image::{Frame, ImageBuffer, Rgba};
+
+    let mut cx = cross_test_cx();
+    let mut store = WorkspaceStore::new();
+    let workspace = store.add("A".into(), WorkspaceIcon::Star, std::env::temp_dir());
+    let browser = store.workspace_mut(workspace.id).unwrap().canvas.add_browser(
+        "Docs".into(), "https://a.test".into(), "desktop".into(), bounds(),
+    );
+    let (view, vcx) = cx.add_window_view(|window, cx| {
+        Canvas::new(store.clone(), LoadOutcome::Loaded, window.window_handle(), None, cx)
+    });
+    vcx.update(|_window, cx| {
+        view.update(cx, |canvas, cx| {
+            test_support::mount_unavailable_browser_for_test(canvas, workspace.id, browser.id, cx);
+        });
+    });
+    vcx.run_until_parked();
+
+    let old = std::sync::Arc::new(RenderImage::new([Frame::new(ImageBuffer::from_pixel(1, 1, Rgba([0, 0, 0, 255])))]));
+    let new = std::sync::Arc::new(RenderImage::new([Frame::new(ImageBuffer::from_pixel(1, 1, Rgba([255, 255, 255, 255])))]));
+    let (old_card, new_card) = (old.clone(), new.clone());
+    let card = vcx.update(|_, cx| {
+        view.read(cx).browser_card_for_test(workspace.id, browser.id).unwrap()
+    });
+    vcx.update(|_window, cx| {
+        card.update(cx, |card, cx| {
+            card.set_frame_for_test(old_card);
+            assert_eq!(std::sync::Arc::strong_count(&old), 2, "card + test hold the old frame");
+            card.apply_frame_for_test(new_card, cx);
+            assert_eq!(std::sync::Arc::strong_count(&old), 1, "the card must release the old frame");
+            assert!(std::sync::Arc::ptr_eq(&card.frame_image_for_test().unwrap(), &new));
+        });
+    });
+}

@@ -23,6 +23,7 @@ use gpui_component::{
 use gpui_component::input::{Input, InputEvent, InputState};
 use canvas_types::{AgentIcon, AgentKind, AgentState, AgentView, CardBounds, Connection, ConnectionTarget, NoteState, ProxyPlacement, TerminalId, TerminalState, WorkspaceColor, WorkspaceIcon, WorkspaceId, WorkspaceState, WorkspaceStore};
 
+use crate::browser_card::BrowserCard;
 use crate::card::{TerminalCard, scroll_delta, terminal_grid, write_shared, SharedPtyWriter};
 use crate::chat::{CanvasMention, MentionKind, omp_breadcrumb_dir, read_omp_breadcrumb, terminal_session_key};
 use crate::text_card::TextCard;
@@ -37,6 +38,8 @@ use crate::permissions::{authorize, Action, Denied, Principal};
 type CardGroups = HashMap<WorkspaceId, Vec<(TerminalId, Entity<TerminalCard>)>>;
 
 type NoteGroups = HashMap<WorkspaceId, Vec<(u64, Entity<TextCard>)>>;
+
+pub(crate) type BrowserGroups = HashMap<WorkspaceId, Vec<(TerminalId, Entity<BrowserCard>)>>;
 
 
 /// 256 bits of randomness from the OS-backed generator, hex encoded. The token
@@ -1925,6 +1928,7 @@ pub struct Canvas {
     drawer: Entity<WorkspaceDrawer>,
     cards: CardGroups,
     notes: NoteGroups,
+    browsers: BrowserGroups,
     error: Option<String>,
     /// Version offered by the signed manifest of a newer stable release.
     update_available: Option<String>,
@@ -1989,6 +1993,7 @@ impl Canvas {
             drawer,
             cards: HashMap::new(),
             notes: HashMap::new(),
+            browsers: HashMap::new(),
             error: None,
             update_available: None,
             placing: false,
@@ -4188,6 +4193,40 @@ impl Canvas {
         }
     }
 
+    /// Persist a browser's current page after an address-bar navigation.
+    pub fn persist_browser_url(
+        &mut self,
+        workspace: WorkspaceId,
+        id: TerminalId,
+        url: String,
+        cx: &mut Context<Self>,
+    ) {
+        let changed = self
+            .store
+            .workspace_mut(workspace)
+            .is_some_and(|state| state.canvas.set_browser_url(id, url));
+        if changed {
+            self.finish_store_change(cx);
+        }
+    }
+
+    /// Persist the emulated client chosen in a browser card's header.
+    pub fn persist_browser_client(
+        &mut self,
+        workspace: WorkspaceId,
+        id: TerminalId,
+        client: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        let changed = self
+            .store
+            .workspace_mut(workspace)
+            .is_some_and(|state| state.canvas.set_browser_client(id, client.to_string()));
+        if changed {
+            self.finish_store_change(cx);
+        }
+    }
+
     /// Surface a verified update offer without applying it mid-session.
     pub fn set_update_available(&mut self, version: String, cx: &mut Context<Self>) {
         self.update_available = Some(version.clone());
@@ -5196,6 +5235,32 @@ impl Render for Canvas {
         } else {
             Vec::new()
         };
+        // The live entity outlives its persisted state by one frame when its
+        // close button calls `remove`; never paint that zombie.
+        let browsers: Vec<_> = if canvas_visible {
+            active
+                .and_then(|id| self.browsers.get(&id).map(|group| (id, group)))
+                .map(|(workspace_id, group)| {
+                    let persisted = self
+                        .store
+                        .workspaces()
+                        .iter()
+                        .find(|workspace| workspace.id == workspace_id)
+                        .map(|workspace| workspace.canvas.browsers());
+                    group
+                        .iter()
+                        .filter(|(id, _)| {
+                            persisted
+                                .as_ref()
+                                .is_some_and(|browsers| browsers.iter().any(|browser| browser.id == *id))
+                        })
+                        .map(|(_, card)| div().child(card.clone()))
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
 
         // Proxies are window-like representations: a press can drag their
         // stored centre, but never selects a card or changes the edge.
@@ -5710,6 +5775,7 @@ impl Render for Canvas {
                             .children(proxy_elements)
                             .children(cards)
                             .children(notes)
+                            .children(browsers)
                             .when(connecting, |area| {
                                 area.child(
                                     div()
@@ -8511,6 +8577,21 @@ mod admin_toggle_tests {
 /// exposes no application API: every function delegates to a helper the real
 /// UI also calls, so the assertions follow production transitions.
 #[cfg(test)]
+impl Canvas {
+    /// The mounted browser entity for one persisted card.
+    pub(crate) fn browser_card_for_test(
+        &self,
+        workspace: WorkspaceId,
+        id: TerminalId,
+    ) -> Option<Entity<BrowserCard>> {
+        self.browsers
+            .get(&workspace)
+            .and_then(|group| group.iter().find(|(card_id, _)| *card_id == id))
+            .map(|(_, card)| card.clone())
+    }
+}
+
+#[cfg(test)]
 pub(crate) mod test_support {
     use super::*;
 
@@ -9241,6 +9322,52 @@ pub(crate) mod test_support {
             card.set_session(session, cx);
         });
         canvas.cards.entry(workspace_id).or_default().push((id, card));
+    }
+
+    /// Test-only: mount an unavailable browser card without launching
+    /// Chromium. The workspace is marked loaded so the canvas paints it.
+    pub(crate) fn mount_unavailable_browser_for_test(
+        canvas: &mut Canvas,
+        workspace_id: WorkspaceId,
+        id: TerminalId,
+        cx: &mut Context<Canvas>,
+    ) {
+        let Some(browser) = canvas
+            .store
+            .workspaces()
+            .iter()
+            .find(|workspace| workspace.id == workspace_id)
+            .and_then(|workspace| workspace.canvas.browser(id))
+            .cloned()
+        else {
+            return;
+        };
+        if let Some(workspace) = canvas.store.workspace_mut(workspace_id) {
+            workspace.mark_loaded();
+        }
+        let bounds = pixel_bounds(browser.bounds);
+        let client = crate::browser::resolve_client(&browser.client);
+        let weak = cx.weak_entity();
+        let error = "Chromium não encontrado: instale o Google Chrome ou o Chromium, ou defina AURI_CHROME."
+            .to_string();
+        let card = cx.new(|cx| {
+            BrowserCard::unavailable_for_test(
+                id,
+                workspace_id,
+                bounds,
+                weak,
+                client,
+                browser.url.clone(),
+                error,
+                cx,
+            )
+        });
+        canvas
+            .browsers
+            .entry(workspace_id)
+            .or_default()
+            .push((id, card));
+        cx.notify();
     }
 
 }

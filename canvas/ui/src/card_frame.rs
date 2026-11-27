@@ -8,7 +8,7 @@ use auro::gpui::{
 use auro::prelude::*;
 use canvas_types::TerminalId;
 
-use crate::theme::{HANDLE, MIN_TERMINAL_HEIGHT, MIN_TERMINAL_WIDTH, TITLE_HEIGHT};
+use crate::theme::HANDLE;
 
 /// At most one card repaint per display frame while dragging.
 pub(crate) const DRAG_NOTIFY_INTERVAL: Duration = Duration::from_millis(16);
@@ -57,23 +57,35 @@ struct DragStart {
     bounds: Bounds<Pixels>,
 }
 
-/// Position, zoom and in-flight drag of one canvas card.
+/// Position, zoom and in-flight drag of one canvas card. The minimum size is
+/// per card type: a browser viewport cannot shrink as far as a terminal.
 pub(crate) struct CardFrame {
     pub bounds: Bounds<Pixels>,
     pub zoom: f32,
     pub offset_x: f32,
     pub offset_y: f32,
+    min_width: f32,
+    min_height: f32,
     drag: Option<DragStart>,
     last_drag_notify: Option<Instant>,
 }
 
 impl CardFrame {
-    pub fn new(bounds: Bounds<Pixels>, zoom: f32, offset_x: f32, offset_y: f32) -> Self {
+    pub fn new(
+        bounds: Bounds<Pixels>,
+        zoom: f32,
+        offset_x: f32,
+        offset_y: f32,
+        min_width: f32,
+        min_height: f32,
+    ) -> Self {
         Self {
             bounds,
             zoom,
             offset_x,
             offset_y,
+            min_width,
+            min_height,
             drag: None,
             last_drag_notify: None,
         }
@@ -129,8 +141,8 @@ impl CardFrame {
             start.mode,
             dx,
             dy,
-            MIN_TERMINAL_WIDTH,
-            MIN_TERMINAL_HEIGHT,
+            self.min_width,
+            self.min_height,
         );
         if bounds == self.bounds {
             return false;
@@ -241,6 +253,7 @@ pub(crate) fn resize_handle<T: 'static>(
     mode: DragMode,
     entity_id: EntityId,
     connect_mode: bool,
+    top_inset: f32,
     on_press: impl Fn(&mut T, Point<Pixels>, &mut Window, &mut Context<T>) + Clone + 'static,
     on_drag: impl Fn(&mut T, &DragMoveEvent<DragToken>, EntityId, &mut App) + Clone + 'static,
 ) -> Stateful<Div> {
@@ -262,8 +275,8 @@ pub(crate) fn resize_handle<T: 'static>(
     });
     handle = match mode {
         DragMode::Move => unreachable!("only resize modes have handles"),
-        DragMode::ResizeLeft => handle.left_0().top(px(TITLE_HEIGHT)).bottom_0().w(px(HANDLE)),
-        DragMode::ResizeRight => handle.right_0().top(px(TITLE_HEIGHT)).bottom_0().w(px(HANDLE)),
+        DragMode::ResizeLeft => handle.left_0().top(px(top_inset)).bottom_0().w(px(HANDLE)),
+        DragMode::ResizeRight => handle.right_0().top(px(top_inset)).bottom_0().w(px(HANDLE)),
         DragMode::ResizeTop => handle.top_0().left(px(HANDLE)).right(px(HANDLE)).h(px(HANDLE)),
         DragMode::ResizeBottom => handle.bottom_0().left(px(HANDLE)).right(px(HANDLE)).h(px(HANDLE)),
         DragMode::ResizeTopLeft => handle.left_0().top_0().w(px(18.0)).h(px(18.0)),
@@ -324,6 +337,8 @@ mod tests {
             0.5,
             7.0,
             9.0,
+            240.0,
+            140.0,
         );
         assert_eq!(frame.screen_rect(), (12.0, 19.0, 150.0, 100.0));
     }

@@ -234,6 +234,19 @@ pub const AGENT_TILE_SIZE: f32 = 32.;
 /// Small admin/member badge after the agent name in the card header.
 pub const AGENT_ROLE_ICON: f32 = 12.;
 
+// Embedded browser card: one address row under a normal card header, and the
+// default desktop/mobile card sizes used when a card is created.
+pub const BROWSER_ADDRESS_HEIGHT: f32 = 28.0;
+pub const BROWSER_MOBILE_WIDTH: f32 = 380.0;
+pub const BROWSER_MOBILE_HEIGHT: f32 = 720.0;
+pub const BROWSER_DESKTOP_WIDTH: f32 = 960.0;
+pub const BROWSER_DESKTOP_HEIGHT: f32 = 640.0;
+/// One wheel event cannot ask Chromium for an unbounded scroll distance.
+pub const BROWSER_SCROLL_LIMIT: f64 = 2000.0;
+/// A browser card never shrinks below a readable viewport.
+pub const MIN_BROWSER_WIDTH: f32 = 240.0;
+pub const MIN_BROWSER_HEIGHT: f32 = 200.0;
+
 use canvas_types::{AgentIcon, WorkspaceColor};
 
 /// Map a workspace's persisted color choice to a concrete swatch.

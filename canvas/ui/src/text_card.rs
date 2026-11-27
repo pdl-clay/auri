@@ -9,7 +9,8 @@ use auro::prelude::*;
 use canvas_types::{ConnectionTarget, WorkspaceId};
 use gpui_component::input::{Input, InputState};
 
-use crate::card::{resize_axis, scroll_delta};
+use crate::card::scroll_delta;
+use crate::card_frame::resize_axis;
 use crate::canvas::Canvas;
 use crate::theme::*;
 

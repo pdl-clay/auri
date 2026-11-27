@@ -21,9 +21,6 @@ use crate::chat_view::ChatView;
 use crate::pty::{BatchedReader, PtySession};
 use crate::theme::*;
 
-// Notes resize through the same axis helper as cards; keep their import path.
-pub(crate) use crate::card_frame::resize_axis;
-
 /// One PTY input stream shared by the terminal view and the host's `ask`
 /// dispatch. The id is workspace-local, so callers key it with both ids.
 pub type SharedPtyWriter = Arc<Mutex<Box<dyn Write + Send>>>;
@@ -173,7 +170,14 @@ impl TerminalCard {
         Self {
             id,
             workspace_id,
-            frame: CardFrame::new(bounds, 1.0, 0.0, 0.0),
+            frame: CardFrame::new(
+                bounds,
+                1.0,
+                0.0,
+                0.0,
+                MIN_TERMINAL_WIDTH,
+                MIN_TERMINAL_HEIGHT,
+            ),
             exited: false,
             agent: None,
             admin: false,
@@ -481,6 +485,7 @@ impl TerminalCard {
             mode,
             entity_id,
             connect_mode,
+            TITLE_HEIGHT,
             move |this, position, _window, cx| {
                 if this.connect_mode {
                     let canvas = this.canvas.clone();

@@ -1,6 +1,7 @@
 //! Host-side view code for the PTY terminal canvas.
 
 pub mod browser;
+pub mod browser_card;
 pub mod browser_session;
 pub mod canvas;
 pub mod card;
