@@ -268,7 +268,7 @@ pub fn run() {
                             .and_then(|entity| {
                                 cx.update_window(handle, |_, window, app| {
                                     entity.update(app, |canvas, cx| {
-                                        canvas.handle_request(&line.token, line.request, window, cx)
+                                        canvas.handle_request(&line.token, line.json, line.request, window, cx)
                                     })
                                 })
                                 .ok()
