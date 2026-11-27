@@ -1,0 +1,921 @@
+//! One live headless Chromium per browser card.
+//!
+//! The UI thread never launches or talks to Chromium directly: [`BrowserSession::spawn`]
+//! starts a worker thread that launches the browser, applies the emulated client,
+//! starts a JPEG screencast and then serves commands. Screencast frames arrive as
+//! [`BrowserEvent::Frame`] values; every command also publishes a fresh
+//! [`BrowserEvent::Snapshot`].
+
+use crate::browser::{BrowserClient, desktop_user_agent};
+use auro::gpui::RenderImage;
+use base64::Engine as _;
+use headless_chrome::browser::tab::EventListener;
+use headless_chrome::browser::tab::point::Point;
+use headless_chrome::protocol::cdp::types::Event;
+use headless_chrome::protocol::cdp::{Emulation, Input, Network, Page, Runtime};
+use headless_chrome::{Browser, LaunchOptions, Tab};
+use std::ffi::OsStr;
+use std::io::Write as _;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
+use std::time::{Duration, Instant};
+
+/// How often a new frame may be acknowledged. Chromium waits for the ack
+/// before painting the next one, so this is the frame-rate cap (~12.5 fps).
+const FRAME_ACK_INTERVAL: Duration = Duration::from_millis(80);
+
+/// Full-page screenshots are capped so a pathological page cannot allocate
+/// gigabytes for one image.
+const MAX_FULL_PAGE_HEIGHT: u32 = 8000;
+
+/// The state of the page at one instant, as shown in the card's address bar.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BrowserSnapshot {
+    pub url: String,
+    pub title: String,
+    pub client_id: String,
+    pub viewport_width: u32,
+    pub viewport_height: u32,
+    pub scroll_x: f64,
+    pub scroll_y: f64,
+    pub ready: bool,
+}
+
+/// Everything the worker pushes at the UI.
+pub enum BrowserEvent {
+    Frame(Arc<RenderImage>),
+    Snapshot(BrowserSnapshot),
+    Unavailable(String),
+}
+
+/// What a command produced.
+#[derive(Debug)]
+pub enum BrowserOutcome {
+    Done,
+    State(BrowserSnapshot),
+    Screenshot {
+        path: PathBuf,
+        width: u32,
+        height: u32,
+        snapshot: BrowserSnapshot,
+    },
+}
+
+/// One thing the UI (or the CLI through it) asks the browser to do.
+pub enum BrowserOp {
+    Goto(String),
+    Back,
+    Reload,
+    Stop,
+    Client(&'static BrowserClient),
+    Click {
+        x: f64,
+        y: f64,
+    },
+    ClickSelector(String),
+    Scroll {
+        x: Option<f64>,
+        y: Option<f64>,
+        dx: f64,
+        dy: f64,
+    },
+    Type {
+        selector: Option<String>,
+        text: String,
+    },
+    Key(String),
+    Screenshot {
+        path: PathBuf,
+        full_page: bool,
+    },
+    State,
+    Shutdown,
+}
+
+struct Command {
+    op: BrowserOp,
+    reply: Option<SyncSender<Result<BrowserOutcome, String>>>,
+}
+
+/// A handle to one running browser. Dropping it shuts the worker and the
+/// browser process down; the temporary profile is removed either way.
+pub struct BrowserSession {
+    /// `None` once [`Drop`] has closed the queue so the worker can exit.
+    commands: Option<mpsc::Sender<Command>>,
+    done: mpsc::Receiver<()>,
+    worker: Option<std::thread::JoinHandle<()>>,
+    /// Chromium's main process id, published by the worker after launch.
+    pid: Arc<AtomicU32>,
+    profile: PathBuf,
+}
+
+impl BrowserSession {
+    /// Start a worker that launches Chromium and navigates to `url`.
+    ///
+    /// Only the profile directory is created here; the browser starts on the
+    /// worker so a slow launch never freezes the UI. A launch failure arrives
+    /// as [`BrowserEvent::Unavailable`] and later commands fail immediately
+    /// with `browser_unavailable` instead of hanging until their timeout.
+    pub fn spawn(
+        client: &'static BrowserClient,
+        url: String,
+        chrome: PathBuf,
+        sandbox: bool,
+        profile: PathBuf,
+    ) -> std::io::Result<(Self, async_channel::Receiver<BrowserEvent>)> {
+        if let Some(parent) = profile.parent() {
+            secure_dir(parent)?;
+        }
+        secure_dir(&profile)?;
+
+        let (event_tx, event_rx) = async_channel::bounded(1);
+        let (command_tx, command_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let pid = Arc::new(AtomicU32::new(0));
+
+        let worker_pid = Arc::clone(&pid);
+        let worker_profile = profile.clone();
+        let worker = std::thread::Builder::new()
+            .name("auri-browser".to_string())
+            .spawn(move || {
+                worker(
+                    client,
+                    url,
+                    chrome,
+                    sandbox,
+                    worker_profile,
+                    event_tx,
+                    command_rx,
+                    worker_pid,
+                    done_tx,
+                )
+            })?;
+
+        Ok((
+            Self {
+                commands: Some(command_tx),
+                done: done_rx,
+                worker: Some(worker),
+                pid,
+                profile,
+            },
+            event_rx,
+        ))
+    }
+
+    /// Send an op and wait up to `timeout` for its result.
+    pub fn command(&self, op: BrowserOp, timeout: Duration) -> Result<BrowserOutcome, String> {
+        let Some(commands) = &self.commands else {
+            return Err("browser_unavailable: session already shut down".to_string());
+        };
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        commands
+            .send(Command {
+                op,
+                reply: Some(reply_tx),
+            })
+            .map_err(|_| "browser_unavailable: browser worker ended".to_string())?;
+        match reply_rx.recv_timeout(timeout) {
+            Ok(result) => result,
+            Err(RecvTimeoutError::Timeout) => {
+                Err("browser_timeout: the browser did not answer".to_string())
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                Err("browser_unavailable: browser worker ended".to_string())
+            }
+        }
+    }
+
+    /// Queue an op without waiting for it to finish.
+    pub fn send(&self, op: BrowserOp) -> Result<(), String> {
+        let Some(commands) = &self.commands else {
+            return Err("browser_unavailable: session already shut down".to_string());
+        };
+        commands
+            .send(Command { op, reply: None })
+            .map_err(|_| "browser_unavailable: browser worker ended".to_string())
+    }
+}
+
+impl Drop for BrowserSession {
+    fn drop(&mut self) {
+        let _ = self.send(BrowserOp::Shutdown);
+        // Closing the queue also wakes a worker that is waiting on it.
+        self.commands.take();
+        let finished = self.done.recv_timeout(Duration::from_millis(500)).is_ok();
+        if !finished {
+            let pid = self.pid.load(Ordering::Relaxed);
+            if pid != 0 {
+                // A wedged Chromium cannot be asked to exit; the worker is
+                // about to lose its transport and finish on its own.
+                unsafe {
+                    libc::kill(pid as i32, libc::SIGKILL);
+                }
+            }
+        }
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+        let _ = std::fs::remove_dir_all(&self.profile);
+    }
+}
+
+fn secure_dir(path: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(path)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn worker(
+    client: &'static BrowserClient,
+    url: String,
+    chrome: PathBuf,
+    sandbox: bool,
+    profile: PathBuf,
+    events: async_channel::Sender<BrowserEvent>,
+    commands: mpsc::Receiver<Command>,
+    pid: Arc<AtomicU32>,
+    done: mpsc::Sender<()>,
+) {
+    if let Err(detail) = run(
+        client, url, chrome, sandbox, &profile, &events, &commands, &pid,
+    ) {
+        let _ = events.send_blocking(BrowserEvent::Unavailable(detail.clone()));
+        drain_commands(&commands, &detail);
+    }
+    let _ = std::fs::remove_dir_all(&profile);
+    let _ = done.send(());
+}
+
+/// Reply to everything already queued with the same startup failure, so a
+/// caller sees `browser_unavailable` instead of waiting for `browser_timeout`.
+fn drain_commands(commands: &mpsc::Receiver<Command>, detail: &str) {
+    while let Ok(command) = commands.recv() {
+        let shutdown = matches!(command.op, BrowserOp::Shutdown);
+        if let Some(reply) = command.reply {
+            let _ = reply.send(Err(format!("browser_unavailable: {detail}")));
+        }
+        if shutdown {
+            break;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run(
+    client: &'static BrowserClient,
+    url: String,
+    chrome: PathBuf,
+    sandbox: bool,
+    profile: &Path,
+    events: &async_channel::Sender<BrowserEvent>,
+    commands: &mpsc::Receiver<Command>,
+    pid: &AtomicU32,
+) -> Result<(), String> {
+    let options = LaunchOptions::default_builder()
+        .headless(true)
+        .sandbox(sandbox)
+        .path(Some(chrome))
+        .user_data_dir(Some(profile.to_path_buf()))
+        .window_size(Some((client.width, client.height)))
+        .idle_browser_timeout(Duration::from_secs(3600))
+        .args(vec![OsStr::new(
+            "--disable-blink-features=AutomationControlled",
+        )])
+        .build()
+        .map_err(|error| format!("browser launch options: {error}"))?;
+
+    let browser =
+        Browser::new(options).map_err(|error| format!("browser launch failed: {error:#}"))?;
+    if let Some(id) = browser.get_process_id() {
+        pid.store(id, Ordering::Relaxed);
+    }
+    let headless_agent = browser
+        .get_version()
+        .map_err(|error| format!("browser version failed: {error:#}"))?
+        .user_agent;
+
+    let tab = browser
+        .new_tab()
+        .map_err(|error| format!("browser tab failed: {error:#}"))?;
+    let mut client = client;
+    apply_client(&tab, client, &headless_agent)?;
+    tab.navigate_to(&url)
+        .map_err(|error| format!("browser navigation failed: {error:#}"))?;
+
+    let (raw_tx, raw_rx) = mpsc::sync_channel::<(String, u32)>(4);
+    let listener_tx = raw_tx.clone();
+    let listener: Arc<dyn EventListener<Event> + Send + Sync> = Arc::new(move |event: &Event| {
+        if let Event::PageScreencastFrame(frame) = event {
+            // Dropping stale frames is what keeps the UI responsive.
+            let _ = listener_tx.try_send((frame.params.data.clone(), frame.params.session_id));
+        }
+    });
+    let listener = tab
+        .add_event_listener(listener)
+        .map_err(|error| format!("browser screencast listener failed: {error:#}"))?;
+    // The pump must be the only receiver so the channel closes on teardown.
+    drop(raw_tx);
+
+    tab.start_screencast(
+        Some(Page::StartScreencastFormatOption::Jpeg),
+        Some(55),
+        Some(client.width),
+        Some(client.height),
+        Some(2),
+    )
+    .map_err(|error| format!("browser screencast failed: {error:#}"))?;
+
+    let pump_tab = Arc::clone(&tab);
+    let pump_events = events.clone();
+    let pump = std::thread::Builder::new()
+        .name("auri-browser-frames".to_string())
+        .spawn(move || pump_frames(pump_tab, raw_rx, pump_events))
+        .map_err(|error| format!("browser frame pump failed: {error}"))?;
+
+    // The initial snapshot is delivered reliably: the UI waits for it to show
+    // the viewport, so dropping it under a burst of frames would stall it.
+    if let Ok(snapshot) = snapshot(&tab, client) {
+        let _ = events.send_blocking(BrowserEvent::Snapshot(snapshot));
+    }
+
+    while let Ok(command) = commands.recv() {
+        let Command { op, reply } = command;
+        if matches!(op, BrowserOp::Shutdown) {
+            if let Some(reply) = reply {
+                let _ = reply.send(Ok(BrowserOutcome::Done));
+            }
+            break;
+        }
+
+        let poll_url = match &op {
+            BrowserOp::Click { .. } | BrowserOp::ClickSelector(_) => true,
+            BrowserOp::Key(key) => key.eq_ignore_ascii_case("enter"),
+            _ => false,
+        };
+        let before = poll_url.then(|| tab.get_url());
+
+        let result = handle(&tab, &mut client, &headless_agent, op);
+        if result.is_ok() {
+            if let Some(before) = before {
+                await_url_change(&tab, &before);
+            }
+        }
+        if let Some(reply) = reply {
+            let _ = reply.send(result);
+        }
+        if let Ok(snapshot) = snapshot(&tab, client) {
+            let _ = events.try_send(BrowserEvent::Snapshot(snapshot));
+        }
+    }
+
+    let _ = tab.stop_screencast();
+    let _ = tab.remove_event_listener(&listener);
+    let _ = pump.join();
+    drop(tab);
+    drop(browser);
+    Ok(())
+}
+
+/// Poll the tab URL for up to a second after a click or Enter. A navigation
+/// that never starts is not an error: the post-command snapshot is still
+/// useful, and a human link click may take a moment to commit.
+fn await_url_change(tab: &Tab, before: &str) {
+    for _ in 0..20 {
+        if tab.get_url() != before {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn apply_client(
+    tab: &Tab,
+    client: &'static BrowserClient,
+    headless_agent: &str,
+) -> Result<(), String> {
+    tab.call_method(Emulation::SetDeviceMetricsOverride {
+        width: client.width,
+        height: client.height,
+        device_scale_factor: client.device_scale_factor,
+        mobile: client.mobile,
+        scale: None,
+        screen_width: Some(client.width),
+        screen_height: Some(client.height),
+        position_x: None,
+        position_y: None,
+        dont_set_visible_size: None,
+        screen_orientation: None,
+        viewport: None,
+        display_feature: None,
+        device_posture: None,
+    })
+    .map_err(|error| format!("browser viewport failed: {error:#}"))?;
+
+    tab.call_method(Emulation::SetTouchEmulationEnabled {
+        enabled: client.mobile,
+        max_touch_points: Some(5),
+    })
+    .map_err(|error| format!("browser touch emulation failed: {error:#}"))?;
+
+    if client.mobile {
+        tab.call_method(Emulation::SetEmitTouchEventsForMouse {
+            enabled: true,
+            configuration: Some(Emulation::SetEmitTouchEventsForMouseConfigurationOption::Mobile),
+        })
+        .map_err(|error| format!("browser touch mouse failed: {error:#}"))?;
+    }
+
+    let user_agent = match client.user_agent {
+        Some(agent) => agent.to_string(),
+        None => desktop_user_agent(headless_agent),
+    };
+    tab.call_method(Network::SetUserAgentOverride {
+        user_agent,
+        accept_language: Some(client.accept_language.to_string()),
+        platform: Some(client.platform.to_string()),
+        user_agent_metadata: None,
+    })
+    .map_err(|error| format!("browser user agent failed: {error:#}"))?;
+
+    tab.call_method(Emulation::SetLocaleOverride {
+        locale: Some(client.locale.to_string()),
+    })
+    .map_err(|error| format!("browser locale failed: {error:#}"))?;
+
+    Ok(())
+}
+
+fn handle(
+    tab: &Tab,
+    client: &mut &'static BrowserClient,
+    headless_agent: &str,
+    op: BrowserOp,
+) -> Result<BrowserOutcome, String> {
+    match op {
+        BrowserOp::Goto(url) => {
+            tab.navigate_to(&url)
+                .map_err(|error| format!("goto failed: {error:#}"))?;
+        }
+        BrowserOp::Back => {
+            evaluate(tab, "history.back()")?;
+        }
+        BrowserOp::Reload => {
+            tab.reload(true, None)
+                .map_err(|error| format!("reload failed: {error:#}"))?;
+        }
+        BrowserOp::Stop => {
+            tab.stop_loading()
+                .map_err(|error| format!("stop failed: {error:#}"))?;
+        }
+        BrowserOp::Client(next) => {
+            apply_client(tab, next, headless_agent)?;
+            *client = next;
+            tab.reload(true, None)
+                .map_err(|error| format!("reload failed: {error:#}"))?;
+        }
+        BrowserOp::Click { x, y } => {
+            if client.mobile {
+                dispatch_touch(tab, x, y, true)?;
+                dispatch_touch(tab, x, y, false)?;
+            } else {
+                tab.click_point(Point { x, y })
+                    .map_err(|error| format!("click failed: {error:#}"))?;
+            }
+        }
+        BrowserOp::ClickSelector(selector) => {
+            tab.find_element(&selector)
+                .map_err(|error| format!("selector {selector} failed: {error:#}"))?
+                .click()
+                .map_err(|error| format!("click on {selector} failed: {error:#}"))?;
+        }
+        BrowserOp::Scroll { x, y, dx, dy } => {
+            tab.call_method(Input::DispatchMouseEvent {
+                Type: Input::DispatchMouseEventTypeOption::MouseWheel,
+                x: x.unwrap_or(f64::from(client.width) / 2.0),
+                y: y.unwrap_or(f64::from(client.height) / 2.0),
+                modifiers: None,
+                timestamp: None,
+                button: None,
+                buttons: None,
+                click_count: None,
+                force: None,
+                tangential_pressure: None,
+                tilt_x: None,
+                tilt_y: None,
+                twist: None,
+                delta_x: Some(dx),
+                delta_y: Some(dy),
+                pointer_Type: None,
+            })
+            .map_err(|error| format!("scroll failed: {error:#}"))?;
+        }
+        BrowserOp::Type { selector, text } => match selector {
+            Some(selector) => {
+                tab.find_element(&selector)
+                    .map_err(|error| format!("selector {selector} failed: {error:#}"))?
+                    .type_into(&text)
+                    .map_err(|error| format!("typing into {selector} failed: {error:#}"))?;
+            }
+            None => {
+                tab.call_method(Input::InsertText { text })
+                    .map_err(|error| format!("typing failed: {error:#}"))?;
+            }
+        },
+        BrowserOp::Key(key) => {
+            tab.press_key(&key)
+                .map_err(|error| format!("key {key} failed: {error:#}"))?;
+        }
+        BrowserOp::Screenshot { path, full_page } => {
+            let (width, height, snapshot) = screenshot(tab, client, &path, full_page)?;
+            return Ok(BrowserOutcome::Screenshot {
+                path,
+                width,
+                height,
+                snapshot,
+            });
+        }
+        BrowserOp::State => {
+            let snapshot = snapshot(tab, client)?;
+            return Ok(BrowserOutcome::State(snapshot));
+        }
+        BrowserOp::Shutdown => {}
+    }
+    Ok(BrowserOutcome::Done)
+}
+
+fn evaluate(tab: &Tab, expression: &str) -> Result<(), String> {
+    tab.call_method(Runtime::Evaluate {
+        expression: expression.to_string(),
+        object_group: None,
+        include_command_line_api: None,
+        silent: None,
+        context_id: None,
+        return_by_value: None,
+        generate_preview: None,
+        user_gesture: None,
+        await_promise: None,
+        throw_on_side_effect: None,
+        timeout: None,
+        disable_breaks: None,
+        repl_mode: None,
+        allow_unsafe_eval_blocked_by_csp: None,
+        unique_context_id: None,
+        serialization_options: None,
+    })
+    .map_err(|error| format!("evaluate {expression} failed: {error:#}"))?;
+    Ok(())
+}
+
+fn dispatch_touch(tab: &Tab, x: f64, y: f64, start: bool) -> Result<(), String> {
+    let touch_points = if start {
+        vec![Input::TouchPoint {
+            x,
+            y,
+            radius_x: None,
+            radius_y: None,
+            rotation_angle: None,
+            force: None,
+            tangential_pressure: None,
+            tilt_x: None,
+            tilt_y: None,
+            twist: None,
+            id: Some(0.0),
+        }]
+    } else {
+        Vec::new()
+    };
+    tab.call_method(Input::DispatchTouchEvent {
+        Type: if start {
+            Input::DispatchTouchEventTypeOption::TouchStart
+        } else {
+            Input::DispatchTouchEventTypeOption::TouchEnd
+        },
+        touch_points,
+        modifiers: None,
+        timestamp: None,
+    })
+    .map_err(|error| format!("touch failed: {error:#}"))?;
+    Ok(())
+}
+
+fn snapshot(tab: &Tab, client: &BrowserClient) -> Result<BrowserSnapshot, String> {
+    let url = tab.get_url();
+    let title = tab
+        .get_title()
+        .map_err(|error| format!("snapshot title failed: {error:#}"))?;
+    let evaluated = tab
+        .call_method(Runtime::Evaluate {
+            expression: "({sx: scrollX, sy: scrollY, ready: document.readyState === \"complete\"})"
+                .to_string(),
+            object_group: None,
+            include_command_line_api: None,
+            silent: None,
+            context_id: None,
+            return_by_value: Some(true),
+            generate_preview: None,
+            user_gesture: None,
+            await_promise: None,
+            throw_on_side_effect: None,
+            timeout: None,
+            disable_breaks: None,
+            repl_mode: None,
+            allow_unsafe_eval_blocked_by_csp: None,
+            unique_context_id: None,
+            serialization_options: None,
+        })
+        .map_err(|error| format!("snapshot evaluate failed: {error:#}"))?;
+    let value = evaluated
+        .result
+        .value
+        .ok_or_else(|| "snapshot: evaluate returned no value".to_string())?;
+    Ok(BrowserSnapshot {
+        url,
+        title,
+        client_id: client.id.to_string(),
+        viewport_width: client.width,
+        viewport_height: client.height,
+        scroll_x: value.get("sx").and_then(|v| v.as_f64()).unwrap_or(0.0),
+        scroll_y: value.get("sy").and_then(|v| v.as_f64()).unwrap_or(0.0),
+        ready: value
+            .get("ready")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+    })
+}
+
+fn screenshot(
+    tab: &Tab,
+    client: &BrowserClient,
+    path: &Path,
+    full_page: bool,
+) -> Result<(u32, u32, BrowserSnapshot), String> {
+    let (width, height) = if full_page {
+        let metrics = tab
+            .call_method(Page::GetLayoutMetrics(None))
+            .map_err(|error| format!("layout metrics failed: {error:#}"))?;
+        let size = metrics.css_content_size;
+        let width = size.width.ceil().max(1.0) as u32;
+        let height = (size.height.ceil().max(1.0) as u32).min(MAX_FULL_PAGE_HEIGHT);
+        (width, height)
+    } else {
+        (client.width, client.height)
+    };
+
+    let captured = tab
+        .call_method(Page::CaptureScreenshot {
+            format: Some(Page::CaptureScreenshotFormatOption::Png),
+            quality: None,
+            clip: Some(Page::Viewport {
+                x: 0.0,
+                y: 0.0,
+                width: f64::from(width),
+                height: f64::from(height),
+                // Chrome works in device pixels; dividing by the scale factor
+                // keeps the PNG in the CSS pixels clicks and scrolls use.
+                scale: 1.0 / client.device_scale_factor,
+            }),
+            from_surface: Some(true),
+            capture_beyond_viewport: Some(full_page),
+            optimize_for_speed: None,
+        })
+        .map_err(|error| format!("screenshot failed: {error:#}"))?;
+    let png = base64::engine::general_purpose::STANDARD
+        .decode(captured.data)
+        .map_err(|error| format!("screenshot decode failed: {error}"))?;
+
+    if let Some(parent) = path.parent() {
+        secure_dir(parent).map_err(|error| format!("screenshot directory failed: {error}"))?;
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(|error| format!("screenshot file failed: {error}"))?;
+    file.write_all(&png)
+        .map_err(|error| format!("screenshot write failed: {error}"))?;
+
+    let (png_width, png_height) =
+        png_size(&png).ok_or_else(|| "screenshot: not a PNG".to_string())?;
+    if (png_width, png_height) != (width, height) {
+        return Err(format!(
+            "screenshot: expected {width}x{height} CSS pixels, got {png_width}x{png_height}"
+        ));
+    }
+
+    Ok((png_width, png_height, snapshot(tab, client)?))
+}
+
+/// Read the IHDR width and height out of a PNG file.
+fn png_size(png: &[u8]) -> Option<(u32, u32)> {
+    if png.len() < 24 || &png[0..8] != b"\x89PNG\r\n\x1a\n" {
+        return None;
+    }
+    let width = u32::from_be_bytes(png[16..20].try_into().ok()?);
+    let height = u32::from_be_bytes(png[20..24].try_into().ok()?);
+    Some((width, height))
+}
+
+/// Decode one JPEG screencast frame into the BGRA image GPUI paints.
+fn decode_screencast_frame(data: &str) -> Result<Arc<RenderImage>, String> {
+    let jpeg = base64::engine::general_purpose::STANDARD
+        .decode(data)
+        .map_err(|error| format!("frame base64 failed: {error}"))?;
+    let image = image::load_from_memory_with_format(&jpeg, image::ImageFormat::Jpeg)
+        .map_err(|error| format!("frame decode failed: {error}"))?;
+    let mut rgba = image.to_rgba8();
+    for pixel in rgba.pixels_mut() {
+        pixel.0.swap(0, 2);
+    }
+    let frame = image::Frame::new(rgba);
+    Ok(Arc::new(RenderImage::new([frame])))
+}
+
+/// Throttle acks, decode frames off the worker and forward the newest one.
+fn pump_frames(
+    tab: Arc<Tab>,
+    raw: mpsc::Receiver<(String, u32)>,
+    events: async_channel::Sender<BrowserEvent>,
+) {
+    let mut last_ack: Option<Instant> = None;
+    while let Ok((data, session_id)) = raw.recv() {
+        if let Some(last) = last_ack {
+            let elapsed = last.elapsed();
+            if elapsed < FRAME_ACK_INTERVAL {
+                std::thread::sleep(FRAME_ACK_INTERVAL - elapsed);
+            }
+        }
+        if let Ok(frame) = decode_screencast_frame(&data) {
+            let _ = events.try_send(BrowserEvent::Frame(frame));
+        }
+        // Chrome does not paint another frame until this one is acknowledged,
+        // even when it could not be decoded.
+        let _ = tab.ack_screencast(session_id);
+        last_ack = Some(Instant::now());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::browser::{client_by_id, discover_chrome};
+
+    #[test]
+    fn jpeg_frames_decode_to_bgra_render_images() {
+        // JPEG has no alpha channel, so the encoder takes RGB bytes. The
+        // source is blue: in the BGRA buffer GPUI expects, blue is byte 0 and
+        // red is byte 2.
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 95)
+            .encode(
+                &[0, 0, 255].repeat(64),
+                8,
+                8,
+                image::ExtendedColorType::Rgb8,
+            )
+            .unwrap();
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&jpeg);
+        let frame = decode_screencast_frame(&b64).unwrap();
+        assert_eq!(frame.size(0).width.0, 8);
+        assert_eq!(frame.size(0).height.0, 8);
+        let bytes = frame.as_bytes(0).unwrap();
+        assert!(
+            bytes[0] > 200,
+            "blue lands first (BGRA): {:?}",
+            &bytes[0..4]
+        );
+        assert!(bytes[2] < 64, "red lands third (BGRA): {:?}", &bytes[0..4]);
+        assert_eq!(bytes[3], 255);
+    }
+
+    #[test]
+    fn png_dimensions_are_read_from_the_header() {
+        let png = [
+            0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, b'I', b'H', b'D', b'R', 0,
+            0, 1, 144, 0, 0, 3, 132, 8, 6, 0, 0, 0,
+        ];
+        assert_eq!(png_size(&png), Some((400, 900)));
+    }
+
+    #[test]
+    fn launch_failure_surfaces_as_browser_unavailable() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = client_by_id("desktop").unwrap();
+        let (session, events) = BrowserSession::spawn(
+            client,
+            "about:blank".into(),
+            PathBuf::from("/nonexistent/chrome-does-not-exist"),
+            true,
+            dir.path().join("profile"),
+        )
+        .unwrap();
+        match events.recv_blocking() {
+            Ok(BrowserEvent::Unavailable(detail)) => assert!(!detail.is_empty()),
+            _ => panic!("expected an unavailable event"),
+        }
+        let error = session
+            .command(BrowserOp::State, Duration::from_secs(1))
+            .unwrap_err();
+        assert!(error.starts_with("browser_unavailable"), "{error}");
+    }
+
+    fn next_snapshot(events: &async_channel::Receiver<BrowserEvent>) -> BrowserSnapshot {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(!remaining.is_zero(), "no snapshot before the deadline");
+            match events.recv_blocking() {
+                Ok(BrowserEvent::Snapshot(snapshot)) => return snapshot,
+                Ok(BrowserEvent::Frame(_)) => {}
+                Ok(BrowserEvent::Unavailable(detail)) => {
+                    panic!("browser unavailable: {detail}")
+                }
+                Err(error) => panic!("event channel closed: {error}"),
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a local Chromium; run with AURI_CHROME=... cargo test -p canvas-ui browser_session::tests::chrome_smoke -- --ignored --nocapture"]
+    fn chrome_smoke_clicks_scrolls_emulates_mobile_and_writes_a_png() {
+        let chrome = discover_chrome().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let html = r#"<!doctype html><meta name="viewport" content="width=device-width, initial-scale=1"><body style="height:3000px"><button id=b style="margin:200px 100px;width:120px;height:40px">CLICK</button><script>let n=0;b.onclick=()=>{n++;document.title='clicks:'+n}</script></body>"#;
+        let url = format!(
+            "data:text/html;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(html)
+        );
+        let client = client_by_id("pixel-8").unwrap();
+        let (session, events) = BrowserSession::spawn(
+            client,
+            "about:blank".into(),
+            chrome.path,
+            true,
+            dir.path().join("profile"),
+        )
+        .unwrap();
+        let first = next_snapshot(&events);
+        assert_eq!(first.viewport_width, 412);
+        session
+            .command(BrowserOp::Goto(url), Duration::from_secs(3))
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        session
+            .command(
+                BrowserOp::Click { x: 160.0, y: 220.0 },
+                Duration::from_secs(3),
+            )
+            .unwrap();
+        let after_click = session
+            .command(BrowserOp::State, Duration::from_secs(3))
+            .unwrap();
+        assert!(matches!(after_click, BrowserOutcome::State(s) if s.title.starts_with("clicks:")));
+        session
+            .command(
+                BrowserOp::Scroll {
+                    x: None,
+                    y: None,
+                    dx: 0.0,
+                    dy: 600.0,
+                },
+                Duration::from_secs(3),
+            )
+            .unwrap();
+        let after_scroll = session
+            .command(BrowserOp::State, Duration::from_secs(3))
+            .unwrap();
+        assert!(matches!(after_scroll, BrowserOutcome::State(s) if s.scroll_y > 500.0));
+        let shot = session
+            .command(
+                BrowserOp::Screenshot {
+                    path: dir.path().join("shot.png"),
+                    full_page: false,
+                },
+                Duration::from_secs(3),
+            )
+            .unwrap();
+        assert!(matches!(
+            shot,
+            BrowserOutcome::Screenshot {
+                width: 412,
+                height: 915,
+                ..
+            }
+        ));
+        assert_eq!(
+            std::fs::read(dir.path().join("shot.png")).unwrap()[1..4],
+            *b"PNG"
+        );
+        let profile = dir.path().join("profile");
+        drop(session);
+        assert!(
+            !profile.exists(),
+            "teardown must remove the temporary profile"
+        );
+    }
+}
