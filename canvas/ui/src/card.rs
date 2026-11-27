@@ -3,12 +3,10 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, Instant};
 use auro::gpui::{
     App, Bounds, Context, CursorStyle, Div, DragMoveEvent, Edges, Entity, EntityId, MouseButton,
-    MouseDownEvent, Pixels, Point, Render, ScrollDelta, ScrollWheelEvent, Size, Stateful,
-
-    WeakEntity, Window, div, px, rgb, svg,
+    MouseDownEvent, Pixels, Point, Render, ScrollDelta, ScrollWheelEvent, Stateful, WeakEntity,
+    Window, div, px, rgb, svg,
 };
 use auro::prelude::*;
 use portable_pty::PtySize;
@@ -17,10 +15,14 @@ use gpui_terminal::{TerminalConfig, TerminalView};
 use canvas_types::{AgentIcon, AgentKind, AgentView, ConnectionTarget, TerminalId, WorkspaceId};
 
 use crate::canvas::{Canvas, card_bounds};
+use crate::card_frame::{CardFrame, DragMode, DragToken, resize_handle as build_resize_handle};
 use crate::chat::omp_breadcrumb_for_pid;
 use crate::chat_view::ChatView;
 use crate::pty::{BatchedReader, PtySession};
 use crate::theme::*;
+
+// Notes resize through the same axis helper as cards; keep their import path.
+pub(crate) use crate::card_frame::resize_axis;
 
 /// One PTY input stream shared by the terminal view and the host's `ask`
 /// dispatch. The id is workspace-local, so callers key it with both ids.
@@ -50,8 +52,6 @@ impl Write for SharedWriter {
     }
 }
 
-/// At most one terminal repaint per display frame while dragging.
-const DRAG_NOTIFY_INTERVAL: Duration = Duration::from_millis(16);
 /// Columns and rows that fit a monospace grid in the given pixel rectangle.
 pub fn grid_size(width_px: f32, height_px: f32, font_px: f32, line_height: f32) -> (u16, u16) {
     let cell_width = 0.6 * font_px;
@@ -64,61 +64,6 @@ pub fn grid_size(width_px: f32, height_px: f32, font_px: f32, line_height: f32) 
 pub(crate) fn terminal_grid(bounds: &Bounds<Pixels>) -> (u16, u16) {
     let content_height = (f32::from(bounds.size.height) - TITLE_HEIGHT - PATH_HEIGHT).max(1.0);
     grid_size(f32::from(bounds.size.width), content_height, FONT_TERMINAL, LINE_HEIGHT_TERMINAL)
-}
-
-/// Resize one axis. Start edges may cross the canvas origin: the canvas pans
-/// and cards can live at negative coordinates, so only the minimum size is a
-/// real limit.
-pub(crate) fn resize_axis(
-    origin: f32,
-    size: f32,
-    delta: f32,
-    min_size: f32,
-    from_start: bool,
-) -> (f32, f32) {
-    if from_start {
-        let step = delta.min(size - min_size);
-        (origin + step, size - step)
-    } else {
-        (origin, (size + delta).max(min_size))
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum DragMode {
-    Move,
-    ResizeLeft,
-    ResizeRight,
-    ResizeTop,
-    ResizeBottom,
-    ResizeTopLeft,
-    ResizeTopRight,
-    ResizeBottomLeft,
-    ResizeBottomRight,
-}
-
-#[derive(Clone, Copy)]
-struct DragToken {
-    mode: DragMode,
-    card_id: EntityId,
-}
-
-impl DragToken {
-    fn new(mode: DragMode, card_id: EntityId) -> Self {
-        Self { mode, card_id }
-    }
-
-    /// GPUI broadcasts drag events to every listener of the same type; only the
-    /// card that started the drag may apply it.
-    fn targets(&self, mode: DragMode, card_id: EntityId) -> bool {
-        self.mode == mode && self.card_id == card_id
-    }
-}
-
-impl Render for DragToken {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -142,18 +87,11 @@ impl Render for ScrollThumb {
     }
 }
 
-#[derive(Clone, Copy)]
-struct DragStart {
-    mode: DragMode,
-    position: Point<Pixels>,
-    bounds: Bounds<Pixels>,
-}
-
 /// Visual card for a single terminal, owning the PTY and its emulator view.
 pub struct TerminalCard {
     pub id: TerminalId,
     pub workspace_id: WorkspaceId,
-    pub bounds: Bounds<Pixels>,
+    frame: CardFrame,
     pub exited: bool,
     agent: Option<(AgentKind, String, AgentIcon)>,
     admin: bool,
@@ -171,13 +109,8 @@ pub struct TerminalCard {
     root: PathBuf,
     /// Owns the child process group; dropping it terminates the session.
     pty: PtySession,
-    drag: Option<DragStart>,
     /// True while the terminal's scrollbar thumb is being dragged.
     scroll_drag: bool,
-    last_drag_notify: Option<Instant>,
-    view_zoom: f32,
-    view_offset_x: f32,
-    view_offset_y: f32,
 }
 
 impl TerminalCard {
@@ -240,7 +173,7 @@ impl TerminalCard {
         Self {
             id,
             workspace_id,
-            bounds,
+            frame: CardFrame::new(bounds, 1.0, 0.0, 0.0),
             exited: false,
             agent: None,
             admin: false,
@@ -255,13 +188,8 @@ impl TerminalCard {
             writer,
             canvas,
             pty,
-            last_drag_notify: None,
-            drag: None,
             scroll_drag: false,
             root,
-            view_zoom: 1.0,
-            view_offset_x: 0.0,
-            view_offset_y: 0.0,
         }
     }
 
@@ -272,6 +200,11 @@ impl TerminalCard {
 
     pub fn write_input(&self, bytes: &[u8]) -> io::Result<()> {
         write_shared(&self.writer, bytes)
+    }
+
+    /// World-space bounds of the card.
+    pub fn bounds(&self) -> Bounds<Pixels> {
+        self.frame.bounds
     }
 
     /// Visible screen rows, top to bottom, for `auri check`.
@@ -397,7 +330,7 @@ impl TerminalCard {
         let session_canvas = self.canvas.clone();
         let session_workspace = self.workspace_id;
         let session_id = self.id;
-        let view_zoom = self.view_zoom;
+        let view_zoom = self.frame.zoom;
         chat.update(cx, |chat, cx| {
             chat.set_zoom(view_zoom, cx);
             chat.set_exited(exited, cx);
@@ -497,10 +430,7 @@ impl TerminalCard {
 
     /// Apply canvas pan/zoom to the card and its text.
     pub fn set_view(&mut self, zoom: f32, offset_x: f32, offset_y: f32, cx: &mut Context<Self>) {
-        let zoom_changed = (self.view_zoom - zoom).abs() > 0.005;
-        self.view_zoom = zoom;
-        self.view_offset_x = offset_x;
-        self.view_offset_y = offset_y;
+        let zoom_changed = self.frame.set_view(zoom, offset_x, offset_y);
         if let Some(chat) = &self.chat {
             chat.update(cx, |chat, cx| chat.set_zoom(zoom, cx));
         }
@@ -514,14 +444,8 @@ impl TerminalCard {
         cx.notify();
     }
 
-
     fn begin_drag(&mut self, mode: DragMode, position: Point<Pixels>) {
-        self.drag = Some(DragStart {
-            mode,
-            position,
-            bounds: self.bounds,
-        });
-        self.last_drag_notify = None;
+        self.frame.begin_drag(mode, position);
     }
 
     fn apply_drag(
@@ -530,72 +454,16 @@ impl TerminalCard {
         entity_id: EntityId,
         cx: &mut App,
     ) {
-        let Some(start) = self.drag else {
-            return;
-        };
-        if !event.drag(cx).targets(start.mode, entity_id) {
+        if !self.frame.apply_drag(event, entity_id, cx) {
             return;
         }
-        let zoom = self.view_zoom.max(0.01);
-        let dx = (f32::from(event.event.position.x) - f32::from(start.position.x)) / zoom;
-        let dy = (f32::from(event.event.position.y) - f32::from(start.position.y)) / zoom;
-        let bounds = start.bounds;
-        let x = f32::from(bounds.origin.x);
-        let y = f32::from(bounds.origin.y);
-        let w = f32::from(bounds.size.width);
-        let h = f32::from(bounds.size.height);
-        let (nx, ny, nw, nh) = match start.mode {
-            DragMode::Move => (x + dx, y + dy, w, h),
-            DragMode::ResizeLeft => {
-                let (nx, nw) = resize_axis(x, w, dx, MIN_TERMINAL_WIDTH, true);
-                (nx, y, nw, h)
-            }
-            DragMode::ResizeRight => {
-                let (_, nw) = resize_axis(x, w, dx, MIN_TERMINAL_WIDTH, false);
-                (x, y, nw, h)
-            }
-            DragMode::ResizeTop => {
-                let (ny, nh) = resize_axis(y, h, dy, MIN_TERMINAL_HEIGHT, true);
-                (x, ny, w, nh)
-            }
-            DragMode::ResizeBottom => {
-                let (_, nh) = resize_axis(y, h, dy, MIN_TERMINAL_HEIGHT, false);
-                (x, y, w, nh)
-            }
-            DragMode::ResizeTopLeft => {
-                let (nx, nw) = resize_axis(x, w, dx, MIN_TERMINAL_WIDTH, true);
-                let (ny, nh) = resize_axis(y, h, dy, MIN_TERMINAL_HEIGHT, true);
-                (nx, ny, nw, nh)
-            }
-            DragMode::ResizeTopRight => {
-                let (_, nw) = resize_axis(x, w, dx, MIN_TERMINAL_WIDTH, false);
-                let (ny, nh) = resize_axis(y, h, dy, MIN_TERMINAL_HEIGHT, true);
-                (x, ny, nw, nh)
-            }
-            DragMode::ResizeBottomLeft => {
-                let (nx, nw) = resize_axis(x, w, dx, MIN_TERMINAL_WIDTH, true);
-                let (_, nh) = resize_axis(y, h, dy, MIN_TERMINAL_HEIGHT, false);
-                (nx, y, nw, nh)
-            }
-            DragMode::ResizeBottomRight => {
-                let (_, nw) = resize_axis(x, w, dx, MIN_TERMINAL_WIDTH, false);
-                let (_, nh) = resize_axis(y, h, dy, MIN_TERMINAL_HEIGHT, false);
-                (x, y, nw, nh)
-            }
-        };
-        self.bounds = Bounds::new(Point::new(px(nx), px(ny)), Size::new(px(nw), px(nh)));
         let canvas = self.canvas.clone();
         cx.defer(move |cx| {
             let _ = canvas.update(cx, |_, cx| cx.notify());
         });
         // The terminal view resizes its PTY from its own measured metrics on
         // the next paint; doing it here as well would resize twice per event.
-        let now = Instant::now();
-        let due = self
-            .last_drag_notify
-            .map_or(true, |last| now.duration_since(last) >= DRAG_NOTIFY_INTERVAL);
-        if due {
-            self.last_drag_notify = Some(now);
+        if self.frame.notify_due() {
             cx.notify(entity_id);
         }
     }
@@ -607,60 +475,28 @@ impl TerminalCard {
         cx: &mut Context<Self>,
         connect_mode: bool,
     ) -> Stateful<Div> {
-        let (element_id, cursor): ((&str, u64), CursorStyle) = match mode {
-            DragMode::Move => unreachable!("only resize modes have handles"),
-            DragMode::ResizeLeft => (("resize-left", id), CursorStyle::ResizeLeftRight),
-            DragMode::ResizeRight => (("resize-right", id), CursorStyle::ResizeLeftRight),
-            DragMode::ResizeTop => (("resize-top", id), CursorStyle::ResizeUpDown),
-            DragMode::ResizeBottom => (("resize-bottom", id), CursorStyle::ResizeUpDown),
-            DragMode::ResizeTopLeft => (("resize-top-left", id), CursorStyle::ResizeUpRightDownLeft),
-            DragMode::ResizeTopRight => (("resize-top-right", id), CursorStyle::ResizeUpLeftDownRight),
-            DragMode::ResizeBottomLeft => (("resize-bottom-left", id), CursorStyle::ResizeUpLeftDownRight),
-            DragMode::ResizeBottomRight => (("resize-bottom-right", id), CursorStyle::ResizeUpRightDownLeft),
-        };
-        let mut handle = div().absolute().id(element_id).cursor(if connect_mode {
-            CursorStyle::Crosshair
-        } else {
-            cursor
-        });
-        handle = match mode {
-            DragMode::Move => unreachable!("only resize modes have handles"),
-            DragMode::ResizeLeft => handle.left_0().top(px(TITLE_HEIGHT)).bottom_0().w(px(HANDLE)),
-            DragMode::ResizeRight => handle.right_0().top(px(TITLE_HEIGHT)).bottom_0().w(px(HANDLE)),
-            DragMode::ResizeTop => handle.top_0().left(px(HANDLE)).right(px(HANDLE)).h(px(HANDLE)),
-            DragMode::ResizeBottom => handle.bottom_0().left(px(HANDLE)).right(px(HANDLE)).h(px(HANDLE)),
-            DragMode::ResizeTopLeft => handle.left_0().top_0().w(px(18.0)).h(px(18.0)),
-            DragMode::ResizeTopRight => handle.right_0().top_0().w(px(HANDLE)).h(px(HANDLE)),
-            DragMode::ResizeBottomLeft => handle.left_0().bottom_0().w(px(18.0)).h(px(18.0)),
-            DragMode::ResizeBottomRight => handle.right_0().bottom_0().w(px(HANDLE)).h(px(HANDLE)),
-        };
-        handle
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                    if this.connect_mode {
-                        let canvas = this.canvas.clone();
-                        let _ = canvas.update(cx, |canvas, cx| {
-                            canvas.complete_connect(ConnectionTarget::Card(id), cx)
-                        });
-                        cx.stop_propagation();
-                        return;
-                    }
-                    cx.stop_propagation();
-                    this.begin_drag(mode, event.position);
-                }),
-            )
-            .on_drag(DragToken::new(mode, entity_id), |token, _, _, cx| cx.new(|_| *token))
-            .on_drag_move(
-                cx.listener(move |this, event: &DragMoveEvent<DragToken>, _, cx| {
-                    this.apply_drag(event, entity_id, cx);
-                }),
-            )
+        build_resize_handle(
+            cx,
+            id,
+            mode,
+            entity_id,
+            connect_mode,
+            move |this, position, _window, cx| {
+                if this.connect_mode {
+                    let canvas = this.canvas.clone();
+                    let _ = canvas.update(cx, |canvas, cx| {
+                        canvas.complete_connect(ConnectionTarget::Card(id), cx)
+                    });
+                    return;
+                }
+                this.begin_drag(mode, position);
+            },
+            move |this, event, entity_id, cx| this.apply_drag(event, entity_id, cx),
+        )
     }
     /// End any active move/resize gesture and restore the terminal body.
     pub fn end_drag(&mut self, cx: &mut Context<Self>) {
-        if self.drag.take().is_some() {
-            self.last_drag_notify = None;
+        if self.frame.end_drag() {
             cx.notify();
         }
     }
@@ -709,10 +545,10 @@ impl Render for TerminalCard {
         let canvas = self.canvas.clone();
         let bounds_canvas = self.canvas.clone();
         let chat_canvas = self.canvas.clone();
-        let saved_bounds = card_bounds(&self.bounds);
+        let saved_bounds = card_bounds(&self.frame.bounds);
         let entity_id = cx.entity_id();
         let scrollbar_terminal = self.terminal.clone();
-        let zoom = self.view_zoom;
+        let zoom = self.frame.zoom;
         let agent = self.agent();
         let admin = self.admin;
         let role_selector = if admin {
@@ -735,10 +571,7 @@ impl Render for TerminalCard {
         };
         let is_agent = agent.is_some();
         let card_chat = chat.clone();
-        let left = f32::from(self.bounds.origin.x) * zoom + self.view_offset_x;
-        let top = f32::from(self.bounds.origin.y) * zoom + self.view_offset_y;
-        let width = f32::from(self.bounds.size.width) * zoom;
-        let height = f32::from(self.bounds.size.height) * zoom;
+        let (left, top, width, height) = self.frame.screen_rect();
         let (display_offset, history, screen_lines) = self.terminal.read(cx).scroll_info();
         let body_h = (height - TITLE_HEIGHT - PATH_HEIGHT).max(1.0);
         let total_lines = (screen_lines + history).max(1);
@@ -1169,33 +1002,12 @@ impl Render for TerminalCard {
 
 #[cfg(test)]
 mod tests {
-    use super::{DragMode, DragToken, ScrollThumb, grid_size, resize_axis, scrollbar_hit_height, scrollbar_hit_width, scrollbar_ratio};
+    use super::{ScrollThumb, grid_size, scrollbar_hit_height, scrollbar_hit_width, scrollbar_ratio};
     use auro::gpui::EntityId;
 
     #[test]
     fn grid_size_uses_monospace_metrics() {
         assert_eq!(grid_size(480.0, 300.0, 12.0, 1.2), (66, 20));
-    }
-    #[test]
-    fn drag_token_targets_only_its_own_card() {
-        let card_a = EntityId::from(1);
-        let card_b = EntityId::from(2);
-        let token = DragToken::new(DragMode::Move, card_b);
-        assert!(token.targets(DragMode::Move, card_b));
-        assert!(!token.targets(DragMode::Move, card_a));
-        assert!(!token.targets(DragMode::ResizeLeft, card_b));
-    }
-
-    #[test]
-    fn resizing_edges_keeps_minimum_size_but_not_the_canvas_origin() {
-        let (origin, size) = resize_axis(100.0, 640.0, -40.0, 240.0, true);
-        assert_eq!((origin, size), (60.0, 680.0));
-        let (origin, size) = resize_axis(100.0, 400.0, -500.0, 240.0, true);
-        assert_eq!((origin, size), (-400.0, 900.0));
-        let (origin, size) = resize_axis(-672.0, 935.0, 500.0, 240.0, true);
-        assert_eq!((origin, size), (-172.0, 435.0));
-        let (_, size) = resize_axis(100.0, 640.0, -40.0, 240.0, false);
-        assert_eq!(size, 600.0);
     }
 
     #[test]

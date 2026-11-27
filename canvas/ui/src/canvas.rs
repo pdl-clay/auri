@@ -909,7 +909,7 @@ fn live_connection_bounds(
             .get(&workspace_id)?
             .iter()
             .find(|(card_id, _)| *card_id == id)
-            .map(|(_, card)| card_bounds(&card.read(cx).bounds)),
+            .map(|(_, card)| card_bounds(&card.read(cx).bounds())),
         ConnectionTarget::Note(id) => canvas
             .notes
             .get(&workspace_id)?
@@ -3240,7 +3240,7 @@ impl Canvas {
                 .or_else(|| {
                     self.cards.get(&workspace_id).and_then(|cards| {
                         cards.iter().rev().find_map(|(id, card)| {
-                            contains(&card.read(cx).bounds).then_some(ConnectionTarget::Card(*id))
+                            contains(&card.read(cx).bounds()).then_some(ConnectionTarget::Card(*id))
                         })
                     })
                 })
@@ -3357,7 +3357,7 @@ impl Canvas {
             self.cards
                 .get(&workspace_id)
                 .and_then(|cards| cards.last())
-                .map(|(_, card)| adjacent_origin(card.read(cx).bounds))
+                .map(|(_, card)| adjacent_origin(card.read(cx).bounds()))
                 .unwrap_or_else(|| Point::new(px(16.0), px(16.0)))
         });
         let bounds = Bounds::new(origin, Size::new(px(CARD_WIDTH), px(CARD_HEIGHT)));
@@ -3418,7 +3418,7 @@ impl Canvas {
             self.cards
                 .get(&self.store.active().unwrap_or_default())
                 .and_then(|cards| cards.last())
-                .map(|(_, card)| adjacent_origin(card.read(cx).bounds))
+                .map(|(_, card)| adjacent_origin(card.read(cx).bounds()))
                 .unwrap_or_else(|| Point::new(px(SPACE_PANEL), px(SPACE_PANEL)))
         });
         let bounds = Bounds::new(origin, Size::new(px(CARD_WIDTH), px(CARD_HEIGHT)));
@@ -4097,7 +4097,7 @@ impl Canvas {
         let mut terminals = Vec::new();
         for (workspace_id, group) in &self.cards {
             for (id, card) in group {
-                terminals.push((*workspace_id, *id, card_bounds(&card.read(cx).bounds)));
+                terminals.push((*workspace_id, *id, card_bounds(&card.read(cx).bounds())));
             }
         }
         let mut notes = Vec::new();

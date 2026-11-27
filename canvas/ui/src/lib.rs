@@ -4,6 +4,7 @@ pub mod browser;
 pub mod browser_session;
 pub mod canvas;
 pub mod card;
+pub mod card_frame;
 pub mod chat;
 pub mod chat_reader;
 pub mod chat_view;
