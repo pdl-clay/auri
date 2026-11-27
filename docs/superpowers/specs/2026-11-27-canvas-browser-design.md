@@ -1,0 +1,309 @@
+# Navegador no canvas — desenho
+
+Data: 2026-11-27
+Status: rascunho — aguardando aprovação do dono
+
+## Intenção
+
+Um cartão de navegador no canvas do Auri, ao lado dos terminais, que um agente
+possa dirigir pelo mesmo CLI `auri` que já usa para falar com outros cartões:
+abrir uma URL, clicar na página, rolar e tirar prints. O humano vê a página ao
+vivo no cartão e pode clicar/rolar também. O navegador pode se apresentar como
+computador ou celular, e o perfil de cliente (viewport, DPR, touch e user
+agent) é selecionável por cartão.
+
+O pedido literal: *"adicionar um navegador em nosso canvas para o agente usar,
+dar cliques na tela e bater print, rolar a tela. Tendo opção de ter para
+navegador de celular e de computador e poder selecionar os clientes."*
+
+## O que o usuário pediu
+
+- Um navegador dentro do canvas, não uma janela externa.
+- O agente controla: clique, rolagem e screenshot.
+- Duas apresentações: computador e celular.
+- Poder selecionar os clientes.
+
+## Goals
+
+1. Criar um cartão de navegador pelo menu "Adicionar" e pelo CLI; remover
+   encerra o processo do navegador.
+2. O cartão mostra a página real, ao vivo, enquanto o agente age.
+3. O agente abre URLs, clica (por coordenada ou seletor CSS), rola, digita,
+   tecla e salva screenshots em arquivo; o caminho volta no CLI.
+4. Perfis de cliente: desktop, notebook, iPhone, Pixel, iPad e iPhone SE.
+   O perfil é escolhido no cabeçalho do cartão e por `auri browser client`.
+5. O humano também clica e rola o cartão; uma barra de endereço permite navegar
+   sem o agente.
+6. O cartão persiste URL, cliente e geometria; reabrir o workspace reabre o
+   navegador.
+7. Permissão pelo grafo do canvas: criar/remover é de administrador; dirigir
+   exige aresta desenhada pelo usuário ou papel de administrador.
+8. Nenhum processo de navegador fica solto ao apagar o cartão, descarregar o
+   workspace ou fechar o app.
+
+## Non-goals (primeiro corte)
+
+- Motores reais Safari/WebKit e Firefox. O primeiro corte é Chromium com
+  emulação de cliente; os perfis mudam viewport/DPR/UA/touch, não o motor.
+- Múltiplas abas por cartão, downloads, permissões de câmera/microfone,
+  DevTools embutido ou passthrough de CDP para o agente.
+- Áudio/vídeo com som; o card mostra frames, não reproduz mídia.
+- Digitação do humano pelo teclado do cartão (o agente digita pelo CLI).
+- Controle de navegador entre workspaces; o cartão é local ao workspace.
+- Persistir cookies/sessão de login entre execuções.
+- Extração de texto/acessibilidade da página para o agente.
+- Empacotar um Chromium dentro do AppImage.
+
+## Anti-goals
+
+- Mostrar um navegador falso (iframe remoto, screenshot de serviço externo, ou
+  placeholder no lugar da página real).
+- Reintroduzir webview/HTML/CSS/JS na UI do Auri. A página roda em um processo
+  Chromium separado; a UI do app continua 100% GPUI.
+- Travar a thread da UI por segundos em navegação ou screenshot.
+- Usar o perfil pessoal do Chrome do usuário como diretório de dados.
+- Deixar o agente dirigir um navegador sem aresta desenhada nem papel de
+  administrador.
+- Deixar processo Chromium órfão depois de apagar o cartão.
+
+## Restrições descobertas na pesquisa
+
+### Webview embutida (descartada)
+
+- `gpui-component` 0.5.1 tem um `webview` opcional baseado em `wry`
+  (`canvas/vendor/gpui-component/src/webview.rs`), marcado `[experimental]`.
+  No Linux, wry usa WebKitGTK/GTK e exige X11 ou XWayland para hospedar a
+  janela; a superfície nativa fica acima da cena GPUI, então overlays do
+  canvas (seleção, menus, conexões) não pintam por cima. O próprio guia do
+  projeto irmão gpui-kit descreve o caminho GTK como inacabado no Linux.
+- A sessão do usuário é Wayland (`XDG_SESSION_TYPE=wayland`), então ancorar uma
+  janela GTK em coordenadas do canvas não é confiável.
+- Consequência: webview embutida não é o caminho do primeiro corte.
+
+### Chromium headless + CDP (verificado nesta máquina)
+
+Spike local com Chrome for Testing 158.0.8127.18, headless, sobre CDP:
+
+- `Emulation.setDeviceMetricsOverride` 390×844, DPR 3, `mobile: true`,
+  touch habilitado → `innerWidth=390`, `devicePixelRatio=3`,
+  `pointer: coarse` verdadeiro (com `<meta name="viewport">`).
+- Clique real via `Input.dispatchMouseEvent` (`mousePressed`/`mouseReleased`)
+  disparou o handler `onclick` da página.
+- Rolagem via `Input.dispatchMouseEvent` com `type: "mouseWheel"` moveu
+  `scrollY` para 600. **Não existe** `Input.dispatchMouseWheelEvent`; a
+  tentativa falhou com `-32601`.
+- `Page.captureScreenshot` devolveu JPEG de 19.200 bytes.
+- `Page.startScreencast` entregou 3 frames em 1,2 s, com metadata de
+  `scrollOffsetY`, `deviceWidth`/`deviceHeight` e `sessionId` para ack.
+
+### Crates
+
+- `headless_chrome` 1.0.22 expõe exatamente o necessário:
+  `LaunchOptions { path, user_data_dir, args, sandbox, ... }`,
+  `Tab::navigate_to`, `Tab::capture_screenshot`, `Tab::click_point`,
+  `Tab::press_key`, `Tab::call_method`, `Tab::add_event_listener`,
+  `Tab::start_screencast`, `Tab::stop_screencast` e `Tab::ack_screencast`.
+  Não é preciso escrever cliente WebSocket/CDP próprio.
+- `image` 0.25 e `base64` 0.22 já estão no `Cargo.lock` por dependências
+  transitivas; entram como dependências diretas.
+- A máquina não tem Chrome/Chromium no `PATH`; tem um Chromium do Playwright em
+  `~/.cache/ms-playwright/chromium-1254/chrome-linux64/chrome`. O app precisa
+  descobrir o binário e explicar quando não achar.
+
+### GPUI
+
+- `gpui::ImageSource::Render(Arc<RenderImage>)` permite pintar um frame já
+  decodificado sem passar pelo cache de assets.
+- `App::drop_image`/`Window::drop_image` removem a textura do atlas. Sem isso,
+  cada frame novo vira uma textura nova e o atlas cresce sem limite.
+- Decodificar JPEG e trocar RGBA→BGRA deve rodar fora da thread da UI.
+
+### Conflito com o desenho original
+
+O desenho de 2026-11-21 tinha como anti-goal "usar webview, HTML, CSS ou
+JavaScript no runtime". Este desenho mantém o anti-goal para a UI do Auri e o
+emenda para o conteúdo de terceiros: a página roda em Chromium separado, e o
+app não renderiza nem executa HTML próprio.
+
+## Decisões tomadas
+
+1. **[seu]** O navegador é um cartão do canvas, dirigível pelo agente e visível
+   para o humano.
+2. **[seu]** Precisa de clique, print e rolagem pelo agente.
+3. **[seu]** Precisa de modo celular e computador, com seleção de cliente.
+4. **[minha]** Motor: Chromium headless dirigido por CDP via `headless_chrome`,
+   um processo por cartão. Sem webview embutida, sem Node, sem Playwright.
+5. **[minha]** "Cliente" = perfil de dispositivo (viewport, DPR, mobile, touch,
+   user agent e locale), aplicado por `Emulation.*`/`Network.*`. O motor é
+   sempre Chromium no primeiro corte; o UA pode dizer Safari/iPhone, mas não é
+   o motor WebKit.
+6. **[minha]** Viewport do cliente é fixa e independente do tamanho do cartão.
+   O cartão escala o frame com `ObjectFit::Contain`; assim o print do agente e
+   as coordenadas de clique falam sempre o mesmo sistema (CSS px do viewport).
+7. **[minha]** Screencast JPEG (~3–5 fps efetivos, `quality 55`,
+   `every_nth_frame 2`) alimenta o cartão; `browser screenshot` gera PNG
+   separado para o agente. O ack do screencast é a válvula de backpressure:
+   o frame só é reconhecido depois de decodificado, e frames velhos são
+   descartados.
+8. **[minha]** Cada cartão tem seu próprio processo e `user_data_dir` temporário
+   (0700, removido ao apagar). Sem cookies persistentes no primeiro corte.
+9. **[minha]** Um Chromium por cartão é mais memória (~150–300 MB cada) e muito
+   menos código que um browser compartilhado com contexts. O uso típico é 1–3
+   cartões; a consolidação fica para depois.
+10. **[minha]** Comandos do agente entram pelo mesmo socket/CLI `auri`. Verbos
+    novos, com a mesma resolução de endereço e o mesmo `--json`.
+11. **[minha]** Criar/remover cartão é admin. Dirigir/alterar cliente é admin
+    ou agente com aresta para o cartão. `browser clients` é leitura livre.
+12. **[minha]** Navegação (`goto`, `reload`, `back`) retorna no início da
+    navegação, sem esperar o load. Print/clique/rolagem têm timeout curto de
+    CDP (3 s). `state` é o ponto de polling do agente.
+13. **[minha]** O cartão inicia junto com o workspace carregado, como os PTYs
+    dos terminais; descarregar o workspace ou apagar o cartão mata o Chromium.
+14. **[minha]** URL persistida é a última endereçada por `goto` ou pela barra
+    de endereço; cliques em links atualizam o título/URL ao vivo no cartão, mas
+    não reescrevem o estado persistido no primeiro corte.
+15. **[minha]** O CLI passa a honrar `--json` para os verbos de navegador
+    (hoje o campo `json` chega ao host e é ignorado). Verbos antigos ficam como
+    estão.
+
+## Forma do primeiro corte
+
+### UI
+
+- Menu "Adicionar" ganha `Navegador`, com ícone `globe.svg` já embutido.
+- Cartão com:
+  - cabeçalho: nome, seletor de cliente, voltar, recarregar, parar, ×;
+  - barra de endereço editável (Enter navega);
+  - corpo: frame da página, com clique e roda mapeados para o viewport;
+  - estados: iniciando, binário ausente, erro de navegação, página encerrada.
+- Cliente padrão ao criar: `desktop`. Tamanho inicial: 960×640 para desktop,
+  380×720 para celular/tablet; trocar de cliente não redimensiona o cartão.
+- Seleção, arrastar, redimensionar e zoom são os mesmos do `TerminalCard`;
+  o corpo do navegador consome clique/roda antes do canvas.
+- Ao trocar de cliente: reaplica emulação, recarrega a URL e mantém o cartão.
+
+### CLI
+
+```sh
+auri browser new [--client ID] [--url URL] [--name N]   # admin
+auri browser remove <address>                           # admin
+auri browser clients                                    # lista perfis
+auri browser doctor                                     # binário/versão
+auri browser goto <address> <url>
+auri browser client <address> <id>
+auri browser click <address> (--x N --y N | --selector CSS)
+auri browser scroll <address> [--x N] [--y N] --dy N [--dx N]
+auri browser type <address> <texto>
+auri browser key <address> <key>                        # Enter, Tab, Escape...
+auri browser screenshot <address> [--path P] [--full-page]
+auri browser state <address>
+auri browser back <address>
+auri browser reload <address>
+```
+
+- Coordenadas e rolagem são CSS px do viewport do cliente, o mesmo espaço do
+  PNG do print.
+- `screenshot` grava PNG em
+  `$XDG_RUNTIME_DIR/auri/browser/<workspace>-<card>/shot-<epoch>.png` (0600),
+  ou em `--path`. `--full-page` usa o `contentSize` com teto de 8000 px de
+  altura. Com `--json` devolve caminho, URL, título e dimensões.
+- `state --json` devolve URL, título, cliente, viewport, DPR, posição de
+  rolagem e se a página está carregando.
+- `auri list` passa a imprimir `browser <id> <nome>` para cartões visíveis ao
+  chamador, como faz com terminais e agentes.
+
+### Perfis de cliente
+
+| id | rótulo | viewport | DPR | mobile/touch | UA |
+|---|---|---|---|---|---|
+| `desktop` | Computador | 1440×900 | 1 | não | Chrome Linux |
+| `notebook` | Notebook | 1280×800 | 1 | não | Chrome Linux |
+| `iphone-15` | iPhone 15 | 393×852 | 3 | sim | Safari iOS |
+| `iphone-se` | iPhone SE | 375×667 | 2 | sim | Safari iOS |
+| `pixel-8` | Pixel 8 | 412×915 | 2.625 | sim | Chrome Android |
+| `ipad-mini` | iPad mini | 744×1133 | 2 | sim | Safari iPad |
+
+O UA de desktop é derivado do UA real do Chromium, trocando `HeadlessChrome`
+por `Chrome`; nunca expõe "Headless" para a página. `accept-language` e locale
+padrão: `pt-BR`.
+
+### Modelo e persistência
+
+- `canvas-types`: `BrowserState { id, name, bounds, url, client }` e
+  `CanvasState.browsers: Vec<BrowserState>` com `#[serde(default)]`.
+- Métodos espelhando `AgentState`: `add_browser`, `remove_browser`,
+  `set_browser_bounds`, `set_browser_url`, `set_browser_client`, `browsers`.
+- `remove_browser` remove arestas do cartão; ids saem do mesmo `next_id` e o
+  `reserve_id_above` do load cobre navegadores.
+- Configs antigas abrem sem o campo; o JSONL por workspace continua igual.
+
+### Permissões
+
+- Novas ações no `permissions.rs`: `BrowserNew`, `BrowserRemove { target }`,
+  `BrowserControl { target }`.
+- Normal só controla cartão com aresta desenhada; admin controla qualquer um.
+- `clients` é leitura livre, como `list`; `state` revela URL/título e por isso
+  exige o mesmo acesso de `check` (aresta ou admin).
+
+### Ciclo de vida
+
+- Início: carregar workspace → criar estado GPUI do cartão → subir Chromium →
+  abrir URL salva (ou `about:blank`) → aplicar cliente → iniciar screencast.
+- Fim: apagar cartão, descarregar workspace ou fechar o app → parar screencast,
+  matar o grupo do processo, remover `user_data_dir` temporário.
+- Falha ao achar binário ou subir o Chromium: cartão mostra erro acionável,
+  `auri browser state` devolve `browser_unavailable` e o app segue funcionando.
+- `auri browser doctor` (admin ou livre) imprime binário encontrado, versão e
+  caminhos procurados.
+
+## Riscos a verificar cedo
+
+- **Protocolo do Chrome**: `headless_chrome` fixa uma versão de tipos CDP; um
+  Chrome muito novo pode divergir. Rodar o smoke test contra o binário
+  encontrado antes de construir o resto.
+- **Binário ausente**: sem Chrome/Chromium nem cache do Playwright, o cartão
+  não funciona. O desenho não baixa navegador; a mensagem precisa dizer onde
+  instalar ou apontar `AURI_CHROME`.
+- **Custo da thread da UI**: os verbos do CLI são síncronos no pipeline atual.
+  Navegação não espera load, mas print/clique ainda podem bloquear dezenas de
+  ms. Se o comportamento incomodar, o próximo passo é um canal de resposta
+  assíncrono no listener, fora deste corte.
+- **CPU/GPU do screencast**: páginas animadas geram muitos frames. O throttle
+  por ack e `every_nth_frame` limita, mas o consumo precisa ser medido.
+- **Anti-bot/headless**: alguns sites detectam headless e bloqueiam. UA e
+  stealth mode não resolvem todos; documentar como limitação.
+- **Sandbox no AppImage**: Chrome pode recusar o sandbox no ambiente do
+  AppImage. Preferir sandbox ligado; expor `AURI_CHROME_NO_SANDBOX=1` como
+  escape consciente, nunca default.
+- **Textura por frame**: sem `drop_image` do frame anterior, o atlas cresce.
+  Isso precisa de teste ou inspeção no primeiro corte.
+
+## Camadas seguintes (fora deste desenho)
+
+- Playwright sidecar para WebKit/Firefox reais e device catalog oficial.
+- Barra de abas por cartão; múltiplos contextos em um único Chromium.
+- Snapshot de texto/DOM e acessibilidade para o agente (além do print).
+- Teclado do humano no cartão; colar/arrastar arquivos.
+- Downloads, DevTools, permissões de mídia, persistência de cookies.
+- Controle entre workspaces e múltiplos agentes no mesmo navegador com fila.
+- Gravação de sessão (frames + ações) para reproduzir um bug.
+
+## O que fica para o builder
+
+A arquitetura em Rust (módulos `browser.rs` e `browser_card.rs`, tipos,
+threads, canais e máquina de estados), as chamadas CDP exatas, o wiring GPUI de
+clique/roda/arraste, o formato dos testes, a descoberta do binário e a ordem de
+implementação. Este documento fixa o **quê** e **por quê**, não a API de cada
+chamada.
+
+## Perguntas para o dono
+
+1. **Motor.** O caminho recomendado é Chromium headless + CDP, com perfis
+   emulados (leve, sem Node). A alternativa é um sidecar Playwright, que dá
+   Chromium/Firefox/WebKit reais e o catálogo oficial de devices, ao custo de
+   Node + Playwright e um protocolo a mais. Webview embutida foi descartada
+   pela pesquisa (Wayland/GTK). Qual você quer?
+2. **"Clientes".** Estou lendo como perfis de dispositivo (desktop/celular/
+   tablet) selecionáveis por cartão. Se você quis dizer "quais agentes podem
+   usar o navegador", isso já é o grafo de conexões + papel de administrador;
+   confirmar se basta ou se quer uma lista explícita de clientes autorizados.
