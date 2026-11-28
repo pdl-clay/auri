@@ -8747,6 +8747,16 @@ mod dispatch_tests {
         });
         assert_eq!(state["viewport_width"], 1440);
 
+        // The live card's Chromium PID pins the process-death assertions below.
+        let pid = vcx.update(|_, cx| {
+            view.read(cx)
+                .browser_card_for_test(workspace_id, id)
+                .expect("the live browser card is mounted")
+                .read(cx)
+                .session_pid()
+                .expect("the session published Chromium's PID")
+        });
+
         let desktop_path = shots.path().join("desktop.png");
         let response = vcx.update(|window, cx| {
             view.update(cx, |canvas, cx| {
@@ -8884,6 +8894,129 @@ mod dispatch_tests {
         });
         assert!(stored_gone, "the store must forget the removed browser");
         assert!(group_empty, "the canvas must drop the live browser card");
+
+        // Removing the card must end the Chromium process, not just its card.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while unsafe { libc::kill(pid as i32, 0) } == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "Chromium {pid} survived BrowserRemove"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            vcx.run_until_parked();
+        }
+    }
+
+    #[test]
+    #[ignore = "launches a real Chromium; set AURI_CHROME and run with --ignored"]
+    fn browser_live_menu_add_renders_and_removes() {
+        use auro::gpui::TestAppContext;
+        use base64::Engine as _;
+
+        crate::browser::discover_chrome()
+            .expect("AURI_CHROME or an installed Chrome/Chromium is required");
+
+        let mut store = WorkspaceStore::new();
+        let workspace = store.add("Auri".into(), WorkspaceIcon::Star, std::env::temp_dir());
+        let workspace_id = workspace.id;
+        store.workspace_mut(workspace_id).unwrap().mark_loaded();
+        let mut cx = TestAppContext::single();
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            gpui_component::theme::Theme::change(gpui_component::theme::ThemeMode::Dark, None, cx);
+        });
+        let (view, vcx) = cx.add_window_view(|window, cx| {
+            Canvas::new(store, LoadOutcome::Fresh, window.window_handle(), None, cx)
+        });
+        vcx.run_until_parked();
+
+        // The AddOption::Browser arm calls exactly this method.
+        vcx.update(|window, cx| {
+            view.update(cx, |canvas, cx| canvas.add_browser(window, cx));
+        });
+        vcx.run_until_parked();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let (id, card) = loop {
+            let found = vcx.update(|_, cx| {
+                view.read(cx)
+                    .browsers
+                    .get(&workspace_id)
+                    .and_then(|group| group.first())
+                    .map(|(id, card)| (*id, card.clone()))
+            });
+            if let Some(found) = found {
+                break found;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the add menu did not create a browser card"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            vcx.run_until_parked();
+        };
+
+        // A blank `about:blank` page produces no headless screencast frame, so
+        // paint real content into the card the menu created. The frame then
+        // proves the menu path reaches a live, painting Chromium.
+        let html = r#"<!doctype html><body style="margin:0;height:600px;background:#123456"><h1 style="color:white">menu</h1></body>"#;
+        let url = format!(
+            "data:text/html;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(html)
+        );
+        vcx.update(|_, cx| {
+            card.update(cx, |card, cx| {
+                card.navigate(url, cx)
+                    .expect("the menu-created card must accept a URL");
+            });
+        });
+        vcx.run_until_parked();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let pid = loop {
+            let (frame, pid, status) = vcx.update(|_, cx| {
+                let card = card.read(cx);
+                (
+                    card.frame_image_for_test().is_some(),
+                    card.session_pid(),
+                    card.status_for_test(),
+                )
+            });
+            if frame {
+                break pid.expect("a painted card has published its Chromium PID");
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the menu browser never painted a frame (status {status}; pid {pid:?})"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            vcx.run_until_parked();
+        };
+
+        vcx.update(|_, cx| {
+            view.update(cx, |canvas, cx| canvas.remove(workspace_id, id, cx));
+        });
+        // This test holds a handle to the card; the canvas just released its
+        // own, so the entity (and its BrowserSession) ends only when we do.
+        drop(card);
+        vcx.run_until_parked();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while unsafe { libc::kill(pid as i32, 0) } == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "Chromium {pid} survived removing the menu-created card"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            vcx.run_until_parked();
+        }
+        let empty = vcx.update(|_, cx| {
+            view.read(cx)
+                .browsers
+                .get(&workspace_id)
+                .is_none_or(|group| group.is_empty())
+        });
+        assert!(empty, "the live menu browser must be gone");
     }
 
     #[test]

@@ -167,20 +167,24 @@ auri browser reload "<address>"
 `about:blank`. `goto` and `new --url` reach only `http`, `https`, `about:blank`
 and `data:`. A host with a numeric port is treated as a host, not a scheme:
 `localhost:3000`, `127.0.0.1:3000`, `[::1]:3000` and `*.local:3000` get
-`http://`; any other `host:port` (and a bare host) gets `https://`. So
-`localhost:3000` and `example.com:8080` work without typing a scheme. Other
-explicit schemes are rejected: `goto` fails with `invalid_url`, while
-`new --url` falls back silently to `about:blank`. In the card's address bar,
-Enter on a rejected address leaves the typed text in place and shows the
-reason next to the field until a navigation starts.
+`http://`; any other `host:port` gets `https://`. A bare local name
+(`localhost`, `127.0.0.1`, `[::1]` or `*.local`) also gets `http://`, while any
+other bare host gets `https://`. So `localhost:3000` and `example.com:8080`
+work without typing a scheme. Other explicit schemes are rejected: `goto`
+fails with `invalid_url`, while `new --url` falls back silently to
+`about:blank`. In the card's address bar, Enter on a rejected address leaves
+the typed text in place and shows the reason next to the field until a
+navigation starts.
 
 `goto`, `reload`, `back` and `client` reply when navigation *starts*, not when
 the page finishes loading. `browser state` reports `ready` true only after the
-main document's load event, and navigation sets it false again from the start.
-Wait by polling `browser state` until `ready` is true before reading content or
-taking a screenshot: a screenshot taken mid-navigation can still show the old
-document, because Chromium keeps painting the previous page until the new one
-commits.
+main document's load event, and a navigation started by one of those verbs sets
+it false from the start. A navigation the page starts itself (a link click, for
+example) is outside that flag, so `ready` can still describe the old document
+until the new one loads. Wait by polling `browser state` until `ready` is true
+before reading content or taking a screenshot under either case: a screenshot
+taken mid-navigation can still show the old document, because Chromium keeps
+painting the previous page until the new one commits.
 
 Coordinates, scroll deltas and screenshot dimensions are all in the client
 viewport's **CSS pixels**, not canvas or card pixels. Take a screenshot with

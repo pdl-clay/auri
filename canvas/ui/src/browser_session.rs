@@ -31,6 +31,108 @@ const FRAME_ACK_INTERVAL: Duration = Duration::from_millis(80);
 /// gigabytes for one image.
 const MAX_FULL_PAGE_HEIGHT: u32 = 8000;
 
+/// The app-exit net for Chromium processes.
+///
+/// Chromium does not die when its parent does, so a normal app exit would
+/// leave a headless browser and all its children behind. Every launched
+/// browser's main PID is recorded in this fixed table; one `atexit` handler
+/// SIGKILLs whatever is still registered. Registration happens on the worker
+/// right after launch and is cleared when the browser is gone, so a recycled
+/// PID is never signalled. The handler only touches atomics and calls
+/// `kill(2)`: no allocation, no locks, no panics (safe in `atexit`).
+#[cfg(unix)]
+mod exit_guard {
+    use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+
+    /// Concurrent browsers are bounded by this table, which must never grow.
+    const SLOTS: usize = 64;
+
+    static PIDS: [AtomicI32; SLOTS] = [const { AtomicI32::new(0) }; SLOTS];
+    static HANDLER: AtomicBool = AtomicBool::new(false);
+
+    /// SIGKILL every registered PID and clear the table.
+    fn kill_all() {
+        for slot in &PIDS {
+            let pid = slot.swap(0, Ordering::SeqCst);
+            if pid > 0 {
+                // SAFETY: `kill` has no memory-safety requirements. A PID that
+                // exited already only yields ESRCH.
+                unsafe {
+                    libc::kill(pid, libc::SIGKILL);
+                }
+            }
+        }
+    }
+
+    extern "C" fn at_exit() {
+        kill_all();
+    }
+
+    fn ensure_handler() {
+        if HANDLER.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        // SAFETY: the handler only touches atomics and calls `kill(2)`, both
+        // valid at process exit.
+        unsafe {
+            libc::atexit(at_exit);
+        }
+    }
+
+    /// Insert a PID without arming the handler. Used by `register` and by the
+    /// unit test, which must not install an `atexit` hook in the test binary.
+    fn insert(pid: u32) {
+        if pid == 0 || pid > i32::MAX as u32 {
+            return;
+        }
+        for slot in &PIDS {
+            if slot
+                .compare_exchange(0, pid as i32, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                return;
+            }
+        }
+    }
+
+    pub(super) fn register(pid: u32) {
+        ensure_handler();
+        insert(pid);
+    }
+
+    /// Forget `pid`, which is no longer the browser's process (normal exit, or
+    /// the session killed it and dropped the browser).
+    pub(super) fn unregister(pid: u32) {
+        if pid == 0 || pid > i32::MAX as u32 {
+            return;
+        }
+        for slot in &PIDS {
+            if slot
+                .compare_exchange(pid as i32, 0, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                return;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn insert_for_test(pid: u32) {
+        insert(pid);
+    }
+
+    #[cfg(test)]
+    pub(super) fn kill_registered_for_test() {
+        kill_all();
+    }
+}
+
+#[cfg(not(unix))]
+mod exit_guard {
+    pub(super) fn register(_pid: u32) {}
+    pub(super) fn unregister(_pid: u32) {}
+}
+
 /// The state of the page at one instant, as shown in the card's address bar.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BrowserSnapshot {
@@ -133,7 +235,10 @@ impl BrowserSession {
         }
         secure_dir(&profile)?;
 
-        let (event_tx, event_rx) = async_channel::bounded(1);
+        // Room for one pending snapshot and one frame: a static page paints a
+        // single frame, and with a one-slot queue that frame lost the race
+        // with the startup snapshot and the card stayed blank forever.
+        let (event_tx, event_rx) = async_channel::bounded(2);
         let (command_tx, command_rx) = mpsc::channel();
         let (done_tx, done_rx) = mpsc::channel();
         let pid = Arc::new(AtomicU32::new(0));
@@ -195,6 +300,15 @@ impl BrowserSession {
         }
     }
 
+    /// Test-only: Chromium's main process id once the worker published it.
+    #[cfg(test)]
+    pub fn pid(&self) -> Option<u32> {
+        match self.pid.load(Ordering::Relaxed) {
+            0 => None,
+            pid => Some(pid),
+        }
+    }
+
     /// Queue an op without waiting for it to finish.
     pub fn send(&self, op: BrowserOp) -> Result<(), String> {
         let Some(commands) = &self.commands else {
@@ -230,6 +344,12 @@ impl Drop for BrowserSession {
         }
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
+        }
+        let pid = self.pid.load(Ordering::Relaxed);
+        if pid != 0 {
+            // A clean worker exit already unregistered; this also covers a
+            // session that killed a wedged browser before joining.
+            exit_guard::unregister(pid);
         }
         let _ = std::fs::remove_dir_all(&self.profile);
     }
@@ -329,9 +449,32 @@ fn run(
         }
         return Ok(());
     }
-    if let Some(id) = browser.get_process_id() {
-        pid.store(id, Ordering::Relaxed);
-    }
+    let Some(id) = browser.get_process_id() else {
+        // Without a PID there is nothing for the exit guard to signal; the
+        // browser object still owns teardown.
+        return serve(browser, client, url, events, commands, navigating);
+    };
+    // Registered before the session serves any command, so a normal app exit
+    // at any point from here on kills this Chromium. `serve` owns the browser
+    // and drops it before returning, so the slot is cleared only after the
+    // process is gone and its PID cannot be reused while registered.
+    exit_guard::register(id);
+    pid.store(id, Ordering::Relaxed);
+    let result = serve(browser, client, url, events, commands, navigating);
+    exit_guard::unregister(id);
+    result
+}
+
+/// Drive one launched browser until its command queue closes. Owns the
+/// `Browser`, so every return path has dropped (and thus terminated) it.
+fn serve(
+    browser: Browser,
+    client: &'static BrowserClient,
+    url: String,
+    events: &async_channel::Sender<BrowserEvent>,
+    commands: &mpsc::Receiver<Command>,
+    navigating: Arc<AtomicBool>,
+) -> Result<(), String> {
     let headless_agent = browser
         .get_version()
         .map_err(|error| format!("browser version failed: {error:#}"))?
@@ -835,6 +978,26 @@ fn decode_screencast_frame(data: &str) -> Result<Arc<RenderImage>, String> {
     Ok(Arc::new(RenderImage::new([frame])))
 }
 
+/// Queue one decoded frame.
+///
+/// A static page paints exactly one frame, so losing it to a busy queue would
+/// leave the card blank until the page paints again. Snapshots share this
+/// channel; wait briefly for room instead of dropping the frame, then fall
+/// back to dropping it (a newer frame will follow when the page changes).
+fn queue_frame(events: &async_channel::Sender<BrowserEvent>, frame: Arc<RenderImage>) {
+    let mut pending = BrowserEvent::Frame(frame);
+    for _ in 0..20 {
+        match events.try_send(pending) {
+            Ok(()) => return,
+            Err(async_channel::TrySendError::Full(event)) => {
+                pending = event;
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(async_channel::TrySendError::Closed(_)) => return,
+        }
+    }
+}
+
 /// Throttle acks, decode frames off the worker and forward the newest one.
 fn pump_frames(
     tab: Arc<Tab>,
@@ -850,7 +1013,7 @@ fn pump_frames(
             }
         }
         if let Ok(frame) = decode_screencast_frame(&data) {
-            let _ = events.try_send(BrowserEvent::Frame(frame));
+            queue_frame(&events, frame);
         }
         // Chrome does not paint another frame until this one is acknowledged,
         // even when it could not be decoded.
@@ -918,6 +1081,46 @@ mod tests {
         assert!(created.is_dir());
         let mode = std::fs::metadata(created).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o700, "a created screenshot directory is private");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn app_exit_guard_kills_only_registered_processes() {
+        use std::process::Command;
+
+        let mut registered = Command::new("sleep").arg("30").spawn().unwrap();
+        let pid = registered.id();
+        exit_guard::insert_for_test(pid);
+
+        let mut unregistered = Command::new("sleep").arg("30").spawn().unwrap();
+        exit_guard::insert_for_test(unregistered.id());
+        exit_guard::unregister(unregistered.id());
+
+        // Same loop the `atexit` handler runs; the test never arms the hook.
+        exit_guard::kill_registered_for_test();
+
+        let mut died = false;
+        for _ in 0..100 {
+            if matches!(registered.try_wait(), Ok(Some(_))) {
+                died = true;
+                break;
+            }
+            if unsafe { libc::kill(pid as i32, 0) } != 0 {
+                died = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(died, "a registered browser PID must be SIGKILLed");
+        let _ = registered.kill();
+        let _ = registered.wait();
+
+        assert!(
+            matches!(unregistered.try_wait(), Ok(None)),
+            "an unregistered PID must not be signalled"
+        );
+        let _ = unregistered.kill();
+        let _ = unregistered.wait();
     }
 
     #[test]
@@ -1110,3 +1313,4 @@ mod tests {
         );
     }
 }
+

@@ -348,6 +348,22 @@ impl BrowserCard {
         self.image.clone()
     }
 
+    /// Test-only: the live Chromium main PID, once the worker published it.
+    #[cfg(test)]
+    pub fn session_pid(&self) -> Option<u32> {
+        self.session.as_ref().and_then(|session| session.pid())
+    }
+
+    /// Test-only diagnostic for live tests whose browser never paints.
+    #[cfg(test)]
+    pub fn status_for_test(&self) -> String {
+        match &self.status {
+            BrowserStatus::Starting => "starting".to_string(),
+            BrowserStatus::Live => "live".to_string(),
+            BrowserStatus::Unavailable(detail) => format!("unavailable: {detail}"),
+        }
+    }
+
     #[cfg(test)]
     pub fn set_frame_for_test(&mut self, image: Arc<RenderImage>) {
         self.image = Some(image);
@@ -390,6 +406,15 @@ impl BrowserCard {
         if let Some(previous) = std::mem::replace(&mut self.image, Some(image)) {
             cx.drop_image(previous, None);
         }
+    }
+
+    /// Run a toolbar navigation command. A rejected-address error describes the
+    /// address field, not this navigation, so it must not linger after the
+    /// user asks for Back, Reload or Stop.
+    fn toolbar_op(&mut self, op: BrowserOp, cx: &mut Context<Self>) {
+        self.address_error = None;
+        self.send_op(op);
+        cx.notify();
     }
 
     fn send_op(&mut self, op: BrowserOp) {
@@ -865,8 +890,8 @@ impl Render for BrowserCard {
                                     .tooltip("Voltar")
                                     .compact()
                                     .with_variant(ButtonVariant::Ghost)
-                                    .on_click(cx.listener(|this, _, _, _| {
-                                        this.send_op(BrowserOp::Back)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.toolbar_op(BrowserOp::Back, cx)
                                     })),
                             )
                             .child(
@@ -875,8 +900,8 @@ impl Render for BrowserCard {
                                     .tooltip("Recarregar")
                                     .compact()
                                     .with_variant(ButtonVariant::Ghost)
-                                    .on_click(cx.listener(|this, _, _, _| {
-                                        this.send_op(BrowserOp::Reload)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.toolbar_op(BrowserOp::Reload, cx)
                                     })),
                             )
                             .child(
@@ -885,8 +910,8 @@ impl Render for BrowserCard {
                                     .tooltip("Parar")
                                     .compact()
                                     .with_variant(ButtonVariant::Ghost)
-                                    .on_click(cx.listener(|this, _, _, _| {
-                                        this.send_op(BrowserOp::Stop)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.toolbar_op(BrowserOp::Stop, cx)
                                     })),
                             )
                             .child(
