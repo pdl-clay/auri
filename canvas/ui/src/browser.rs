@@ -139,10 +139,48 @@ pub fn desktop_user_agent(headless_user_agent: &str) -> String {
         .replace("Headless", "")
 }
 
+/// Split `host:port` from the optional path/query/fragment after the port.
+/// The port must be numeric, which is what distinguishes `localhost:3000`
+/// from the scheme `javascript:`.
+fn split_host_port(input: &str) -> Option<&str> {
+    let (host, rest) = input.split_once(':')?;
+    (!host.is_empty() && port_then_rest(rest)).then_some(host)
+}
+
+/// True when `rest` starts with a numeric port followed by an optional path,
+/// query or fragment (the text after `host:` or after `[::1]:`).
+fn port_then_rest(rest: &str) -> bool {
+    let digits = rest.chars().take_while(|c| c.is_ascii_digit()).count();
+    if digits == 0 {
+        return false;
+    }
+    let tail = &rest[digits..];
+    tail.is_empty() || tail.starts_with('/') || tail.starts_with('?') || tail.starts_with('#')
+}
+
+/// True when the suffix after an IPv6 literal is `:<digits>[path]`.
+fn has_port_suffix(rest: &str) -> bool {
+    rest.strip_prefix(':').is_some_and(port_then_rest)
+}
+
+/// A name a developer would type for an intranet or local server.
+/// Local development servers speak plain HTTP; public hosts default to HTTPS.
+fn scheme_for_host(host: &str) -> &'static str {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    if host == "localhost" || host.ends_with(".local") || host == "127.0.0.1" || host == "::1" {
+        "http"
+    } else {
+        "https"
+    }
+}
+
 /// Normalize what a user (or agent) typed into a navigable URL.
 ///
 /// Only web pages, the blank page and `data:` documents are reachable: local
 /// files and script URLs are refused so a canvas card cannot read the disk.
+/// A host with a numeric port is a host, not a scheme: `localhost:3000`,
+/// `127.0.0.1:3000`, `[::1]:3000` and `*.local:3000` become `http://`, other
+/// host:port pairs (and bare hosts) become `https://`.
 pub fn normalize_url(input: &str) -> Result<String, String> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
@@ -156,6 +194,26 @@ pub fn normalize_url(input: &str) -> Result<String, String> {
     {
         return Ok(trimmed.to_string());
     }
+    if trimmed.starts_with('[') {
+        if let Some(end) = trimmed.find(']') {
+            let host = &trimmed[1..end];
+            let after = &trimmed[end + 1..];
+            let shaped = after.is_empty()
+                || after.starts_with('/')
+                || after.starts_with('?')
+                || after.starts_with('#')
+                || has_port_suffix(after);
+            if shaped {
+                return Ok(format!("{}://{trimmed}", scheme_for_host(host)));
+            }
+        }
+        return Err(format!("url scheme not allowed: {trimmed}"));
+    }
+    // A numeric port is what distinguishes `localhost:3000` from the scheme
+    // `javascript:`; any host:port is a host, not a scheme.
+    if let Some(host) = split_host_port(trimmed) {
+        return Ok(format!("{}://{trimmed}", scheme_for_host(host)));
+    }
     if let Some(colon) = trimmed.find(':') {
         let scheme = &trimmed[..colon];
         let is_scheme = !scheme.is_empty()
@@ -167,7 +225,7 @@ pub fn normalize_url(input: &str) -> Result<String, String> {
             return Err(format!("url scheme not allowed: {scheme}"));
         }
     }
-    Ok(format!("https://{trimmed}"))
+    Ok(format!("{}://{trimmed}", scheme_for_host(trimmed)))
 }
 
 /// Map a window-space click onto the client viewport, accounting for the
@@ -396,13 +454,41 @@ pub fn discover_chrome() -> Result<ChromeBinary, ChromeUnavailable> {
 }
 
 /// Ask a browser binary for its version string, e.g. `Chromium 126.0.6478.0`.
+///
+/// `browser doctor` runs on the UI thread, so a wedged executable must not
+/// freeze the app: wait at most half a second, then kill it and report no
+/// version.
 pub fn chrome_version(path: &Path) -> Option<String> {
-    let output = std::process::Command::new(path).arg("--version").output().ok()?;
-    if !output.status.success() {
-        return None;
+    let mut child = std::process::Command::new(path)
+        .arg("--version")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return None;
+                }
+                let mut stdout = String::new();
+                let mut pipe = child.stdout.take()?;
+                std::io::Read::read_to_string(&mut pipe, &mut stdout).ok()?;
+                let version = stdout.trim().to_string();
+                return (!version.is_empty()).then_some(version);
+            }
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(_) => return None,
+        }
     }
-    let version = String::from_utf8(output.stdout).ok()?.trim().to_string();
-    (!version.is_empty()).then_some(version)
 }
 
 #[cfg(test)]
@@ -442,9 +528,39 @@ mod tests {
     fn normalize_url_adds_https_and_rejects_local_schemes() {
         assert_eq!(normalize_url("example.com").unwrap(), "https://example.com");
         assert_eq!(normalize_url("about:blank").unwrap(), "about:blank");
+        assert_eq!(normalize_url("https://x").unwrap(), "https://x");
         assert!(normalize_url("javascript:alert(1)").is_err());
         assert!(normalize_url("file:///etc/passwd").is_err());
+        assert!(normalize_url("file:").is_err());
         assert!(normalize_url("").is_err());
+    }
+
+    #[test]
+    fn normalize_url_treats_host_port_as_a_host() {
+        assert_eq!(
+            normalize_url("localhost:3000").unwrap(),
+            "http://localhost:3000"
+        );
+        assert_eq!(
+            normalize_url("127.0.0.1:3000").unwrap(),
+            "http://127.0.0.1:3000"
+        );
+        assert_eq!(
+            normalize_url("example.com:8080").unwrap(),
+            "https://example.com:8080"
+        );
+        assert_eq!(normalize_url("[::1]:3000").unwrap(), "http://[::1]:3000");
+        assert_eq!(
+            normalize_url("dev.local:8080/app").unwrap(),
+            "http://dev.local:8080/app"
+        );
+        assert_eq!(normalize_url("localhost").unwrap(), "http://localhost");
+        assert_eq!(normalize_url("[2001:db8::1]").unwrap(), "https://[2001:db8::1]");
+        assert_eq!(
+            normalize_url("myserver:8080").unwrap(),
+            "https://myserver:8080"
+        );
+        assert!(normalize_url("javascript:").is_err());
     }
 
     #[test]
@@ -464,6 +580,34 @@ mod tests {
             std::path::PathBuf::from("/run/user/1000/auri/browser/2-9/shot-42.png")
         );
         assert!(profile_dir(base, 2, 9, 7).starts_with("/run/user/1000/auri/browser/2-9-7"));
+    }
+
+    #[test]
+    fn chrome_version_reads_stdout_and_bounds_a_hung_binary() {
+        let dir = tempfile::tempdir().unwrap();
+        let write_script = |name: &str, body: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, body).unwrap();
+            let mut perms = std::fs::metadata(&path).unwrap().permissions();
+            std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
+            std::fs::set_permissions(&path, perms).unwrap();
+            path
+        };
+
+        let fast = write_script("fast-chrome", "#!/bin/sh\necho 'Chromium 126.0.6478.0'\n");
+        assert_eq!(
+            chrome_version(&fast).as_deref(),
+            Some("Chromium 126.0.6478.0")
+        );
+
+        let hung = write_script("hung-chrome", "#!/bin/sh\nsleep 5\n");
+        let started = std::time::Instant::now();
+        assert_eq!(chrome_version(&hung), None);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(3),
+            "the version probe must not wait for a wedged binary: {:?}",
+            started.elapsed()
+        );
     }
 
     #[test]

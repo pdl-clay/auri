@@ -52,6 +52,9 @@ pub struct BrowserCard {
     url: String,
     address_text: String,
     address_focused: bool,
+    /// The reason the last address-bar Enter was refused, shown next to the
+    /// field until a navigation starts.
+    address_error: Option<String>,
     snapshot: Option<BrowserSnapshot>,
     status: BrowserStatus,
     image: Option<Arc<RenderImage>>,
@@ -186,6 +189,7 @@ impl BrowserCard {
             url: url.clone(),
             address_text: url,
             address_focused: false,
+            address_error: None,
             snapshot: None,
             status,
             image: None,
@@ -230,6 +234,7 @@ impl BrowserCard {
             address_text: url.clone(),
             url,
             address_focused: false,
+            address_error: None,
             snapshot: None,
             status: BrowserStatus::Unavailable(error),
             image: None,
@@ -285,15 +290,25 @@ impl BrowserCard {
         cx.notify();
     }
 
+    /// The actionable reason the session is gone, including the worker's
+    /// startup or teardown detail when it recorded one.
+    fn unavailable_error(&self) -> String {
+        match &self.status {
+            BrowserStatus::Unavailable(detail) => format!("browser_unavailable: {detail}"),
+            _ => "browser_unavailable: o navegador não está em execução".to_string(),
+        }
+    }
+
     /// Normalize and load a URL. Persisting it is the canvas' job.
     pub fn navigate(&mut self, url: String, cx: &mut Context<Self>) -> Result<(), String> {
         let normalized = browser::normalize_url(&url)?;
         self.url = normalized.clone();
         self.address_text = normalized.clone();
         let Some(session) = &self.session else {
-            return Err("browser_unavailable: o navegador não está em execução".to_string());
+            return Err(self.unavailable_error());
         };
         session.send(BrowserOp::Goto(normalized))?;
+        self.address_error = None;
         cx.notify();
         Ok(())
     }
@@ -302,7 +317,7 @@ impl BrowserCard {
     /// block the UI (header buttons, clicks) use `send_op` instead.
     pub fn command(&mut self, op: BrowserOp) -> Result<BrowserOutcome, String> {
         let Some(session) = &self.session else {
-            return Err("browser_unavailable: o navegador não está em execução".to_string());
+            return Err(self.unavailable_error());
         };
         session.command(op, BROWSER_COMMAND_TIMEOUT)
     }
@@ -323,7 +338,7 @@ impl BrowserCard {
         &self.name
     }
 
-    #[cfg(test)]
+    /// The emulated profile id currently shown by the card.
     pub fn client_id(&self) -> &'static str {
         self.client.id
     }
@@ -487,17 +502,28 @@ impl BrowserCard {
                 }
                 InputEvent::PressEnter { secondary: false } => {
                     let text = state.read(cx).value().to_string();
-                    let Ok(url) = browser::normalize_url(&text) else {
-                        // Leave the typed text alone; an invalid address is
-                        // never written to the store.
-                        return;
+                    let url = match browser::normalize_url(&text) {
+                        Ok(url) => url,
+                        Err(error) => {
+                            // Leave the typed text alone; the reason shows in
+                            // the address row until a navigation starts.
+                            this.address_error = Some(error);
+                            cx.notify();
+                            return;
+                        }
                     };
-                    if this.navigate(url.clone(), cx).is_ok()
-                        && let Some(canvas) = this.canvas.upgrade()
-                    {
-                        let _ = canvas.update(cx, |canvas, cx| {
-                            canvas.persist_browser_url(workspace_id, id, url, cx)
-                        });
+                    match this.navigate(url.clone(), cx) {
+                        Ok(()) => {
+                            if let Some(canvas) = this.canvas.upgrade() {
+                                let _ = canvas.update(cx, |canvas, cx| {
+                                    canvas.persist_browser_url(workspace_id, id, url, cx)
+                                });
+                            }
+                        }
+                        Err(error) => {
+                            this.address_error = Some(error);
+                            cx.notify();
+                        }
                     }
                 }
                 _ => {}
@@ -898,8 +924,20 @@ impl Render for BrowserCard {
                             .focus_bordered(false)
                             .text_size(px(FONT_CARD_PATH * zoom))
                             .text_color(rgb(COLOR_FOREGROUND))
-                            .h_full(),
-                    ),
+                            .h_full()
+                            .flex_1(),
+                    )
+                    .when_some(self.address_error.clone(), |row, error| {
+                        row.child(
+                            div()
+                                .flex_none()
+                                .max_w(px(220.0 * zoom))
+                                .overflow_hidden()
+                                .text_size(px(FONT_CARD_PATH * zoom))
+                                .text_color(rgb(COLOR_DANGER))
+                                .child(error),
+                        )
+                    }),
             )
             .child(
                 div()

@@ -1013,8 +1013,8 @@ impl WorkspaceStore {
         &self.workspaces
     }
 
-    /// Remove one card (agent or terminal) from `workspace` and drop every
-    /// edge touching it, including copies of the edge stored in other workspaces.
+    /// Remove one card (agent, terminal or browser) from `workspace` and drop
+    /// every edge touching it, including copies of the edge stored in other workspaces.
     pub fn remove_card(&mut self, workspace: WorkspaceId, id: TerminalId) -> bool {
         let Some(owner) = self.workspace_mut(workspace) else {
             return false;

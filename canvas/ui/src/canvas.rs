@@ -1147,6 +1147,28 @@ fn browser_state_json(snapshot: &BrowserSnapshot) -> String {
     .to_string()
 }
 
+/// The `goto --json` reply. The last snapshot is echoed only when it already
+/// describes the requested URL; otherwise the reply states the requested URL
+/// with `ready: false`, because navigation has started but not committed.
+fn browser_goto_json(url: &str, client: &str, snapshot: Option<&BrowserSnapshot>) -> String {
+    let (url, title, client, ready) = match snapshot {
+        Some(snapshot) if snapshot.url == url => (
+            snapshot.url.as_str(),
+            snapshot.title.as_str(),
+            snapshot.client_id.as_str(),
+            snapshot.ready,
+        ),
+        _ => (url, "", client, false),
+    };
+    serde_json::json!({
+        "url": url,
+        "title": title,
+        "client": client,
+        "ready": ready,
+    })
+    .to_string()
+}
+
 /// Run one blocking op and reply `ok`; the only wait is the card's own
 /// three-second command timeout.
 fn browser_command_ok(
@@ -1273,6 +1295,25 @@ fn replied(text: impl Into<String>) -> DispatchOutcome {
 
 fn refused(reason: &str) -> DispatchOutcome {
     outcome(Response::Err(reason.into()), Vec::new(), false)
+}
+
+/// Remove a card whose type `dispatch` already checked against the verb, so a
+/// `terminal remove` can never delete a browser and vice versa.
+fn remove_typed_card(
+    store: &mut WorkspaceStore,
+    registry: &mut AgentRegistry,
+    workspace_id: WorkspaceId,
+    id: TerminalId,
+) -> DispatchOutcome {
+    if !store.remove_card(workspace_id, id) {
+        return refused("card_not_found");
+    }
+    registry.revoke_agent(workspace_id, id);
+    outcome(
+        Response::Ok(String::new()),
+        vec![Effect::RemoveCard { workspace: workspace_id, id }],
+        true,
+    )
 }
 
 /// Visible screen text, trimmed at the bottom and optionally limited to the
@@ -1659,20 +1700,23 @@ fn dispatch(
                 true,
             )
         }
-        Request::TerminalRemove { target } | Request::AgentRemove { target } => {
+        Request::TerminalRemove { target } => {
             let Some(ConnectionTarget::Card(id)) = Canvas::resolve_target(workspace, &target) else {
                 return refused("unknown_target");
             };
-            let removed = store.remove_card(workspace_id, id);
-            if !removed {
-                return refused("card_not_found");
+            if !workspace.canvas.terminals().iter().any(|terminal| terminal.id == id) {
+                return refused("unknown_target");
             }
-            registry.revoke_agent(workspace_id, id);
-            outcome(
-                Response::Ok(String::new()),
-                vec![Effect::RemoveCard { workspace: workspace_id, id }],
-                true,
-            )
+            remove_typed_card(store, registry, workspace_id, id)
+        }
+        Request::AgentRemove { target } => {
+            let Some(ConnectionTarget::Card(id)) = Canvas::resolve_target(workspace, &target) else {
+                return refused("unknown_target");
+            };
+            if workspace.canvas.agent(id).is_none() {
+                return refused("unknown_target");
+            }
+            remove_typed_card(store, registry, workspace_id, id)
         }
         Request::AgentRole { target, admin } => {
             let Some(ConnectionTarget::Card(id)) = Canvas::resolve_target(workspace, &target) else {
@@ -2649,27 +2693,15 @@ impl Canvas {
                     return Response::Err(error);
                 }
                 self.persist_browser_url(workspace, browser_id, normalized.clone(), cx);
-                let snapshot = match browser_command_state(&card, cx) {
-                    Ok(snapshot) => snapshot,
-                    Err(error) => return Response::Err(error),
-                };
+                // Navigation has started, not finished: answer immediately
+                // instead of waiting for a State round trip. The last
+                // snapshot is only meaningful when it already describes the
+                // requested URL; `state` is the polling verb for readiness.
                 if json {
-                    // A non-blocking navigate may still answer with the old
-                    // page; never echo a URL other than the one requested.
-                    let (url, title, ready) = if snapshot.url == normalized {
-                        (snapshot.url, snapshot.title, snapshot.ready)
-                    } else {
-                        (normalized.clone(), String::new(), false)
-                    };
-                    Response::Ok(
-                        serde_json::json!({
-                            "url": url,
-                            "title": title,
-                            "client": snapshot.client_id,
-                            "ready": ready,
-                        })
-                        .to_string(),
-                    )
+                    let card = card.read(cx);
+                    let reply =
+                        browser_goto_json(&normalized, card.client_id(), card.snapshot());
+                    Response::Ok(reply)
                 } else {
                     Response::Ok(text_row(&normalized))
                 }
@@ -3104,6 +3136,20 @@ impl Canvas {
         cx.defer(move |cx| card.update(cx, |card, cx| card.drop_texture(cx)));
     }
 
+    /// Release the atlas textures of a workspace's browser cards before their
+    /// entities are dropped (unload, delete, rebuild, store restart). Deferred
+    /// for the same re-entrancy reason as [`Self::drop_browser_entity`].
+    fn release_browser_textures(cards: Vec<(TerminalId, Entity<BrowserCard>)>, cx: &mut App) {
+        if cards.is_empty() {
+            return;
+        }
+        cx.defer(move |cx| {
+            for (_, card) in cards {
+                card.update(cx, |card, cx| card.drop_texture(cx));
+            }
+        });
+    }
+
     /// Own the host socket for the canvas' lifetime; dropping it stops the
     /// listener and unlinks the socket.
     pub fn set_listener(&mut self, listener: crate::HostListener) {
@@ -3288,10 +3334,11 @@ impl Canvas {
                     let dropped_browsers = self.browsers.remove(&id).unwrap_or_default();
                     self.finish_store_change(cx);
                     // Dropping these entities ends every PTY and Chromium in
-                    // the workspace.
+                    // the workspace; release the last frames from the atlas
+                    // first.
+                    Self::release_browser_textures(dropped_browsers, cx);
                     drop(dropped);
                     drop(dropped_notes);
-                    drop(dropped_browsers);
                 }
             }
             DrawerAction::Delete(id) => {
@@ -3303,10 +3350,11 @@ impl Canvas {
                     let dropped_browsers = self.browsers.remove(&id).unwrap_or_default();
                     self.finish_store_change(cx);
                     // Dropping the card handles terminates that workspace's
-                    // shells and closes its browsers.
+                    // shells and closes its browsers; release the last frames
+                    // from the atlas first.
+                    Self::release_browser_textures(dropped_browsers, cx);
                     drop(dropped);
                     drop(dropped_notes);
-                    drop(dropped_browsers);
                 }
             }
             DrawerAction::Select(id) => {
@@ -3422,7 +3470,9 @@ impl Canvas {
         self.registry.clear();
         self.cards.clear();
         self.notes.clear();
-        self.browsers.clear();
+        let dropped_browsers: Vec<(TerminalId, Entity<BrowserCard>)> =
+            self.browsers.drain().flat_map(|(_, group)| group).collect();
+        Self::release_browser_textures(dropped_browsers, cx);
         self.error = None;
         self.persist_store(cx);
         self.sync_drawer(cx);
@@ -5066,9 +5116,9 @@ impl Canvas {
         let dropped = self.cards.remove(&id).unwrap_or_default();
         let dropped_notes = self.notes.remove(&id).unwrap_or_default();
         let dropped_browsers = self.browsers.remove(&id).unwrap_or_default();
+        Self::release_browser_textures(dropped_browsers, cx);
         drop(dropped);
         drop(dropped_notes);
-        drop(dropped_browsers);
 
         let (zoom, offset_x, offset_y) = (self.zoom, self.offset_x, self.offset_y);
         let ids = terminals
@@ -8320,6 +8370,93 @@ mod dispatch_tests {
         assert_eq!(refused.response, Response::Err("permission_denied".into()));
     }
 
+    fn browser_snapshot_for_test(
+        url: &str,
+        title: &str,
+        client: &str,
+        ready: bool,
+    ) -> BrowserSnapshot {
+        BrowserSnapshot {
+            url: url.into(),
+            title: title.into(),
+            client_id: client.into(),
+            viewport_width: 1440,
+            viewport_height: 900,
+            scroll_x: 0.0,
+            scroll_y: 0.0,
+            ready,
+        }
+    }
+
+    #[test]
+    fn browser_goto_json_only_echoes_a_matching_snapshot() {
+        let parsed = |text: &str| serde_json::from_str::<serde_json::Value>(text).unwrap();
+
+        let stale = browser_snapshot_for_test("https://old.test", "Old", "desktop", true);
+        let reply = parsed(&browser_goto_json(
+            "https://new.test",
+            "desktop",
+            Some(&stale),
+        ));
+        assert_eq!(reply["url"], "https://new.test");
+        assert_eq!(reply["title"], "");
+        assert_eq!(reply["client"], "desktop");
+        assert_eq!(reply["ready"], false);
+
+        let current = browser_snapshot_for_test("https://new.test", "New", "pixel-8", true);
+        let reply = parsed(&browser_goto_json(
+            "https://new.test",
+            "desktop",
+            Some(&current),
+        ));
+        assert_eq!(reply["title"], "New");
+        assert_eq!(reply["client"], "pixel-8");
+        assert_eq!(reply["ready"], true);
+
+        let reply = parsed(&browser_goto_json("https://new.test", "desktop", None));
+        assert_eq!(reply["ready"], false);
+    }
+
+    #[test]
+    fn terminal_and_agent_remove_refuse_a_browser_target() {
+        let mut admin = harness(true, false);
+        let (terminal, agent, browser) = {
+            let workspace = admin.store.workspace_mut(admin.workspace).unwrap();
+            let terminal = workspace.canvas.add();
+            let agent = workspace.canvas.add_agent(AgentKind::Claude, bounds());
+            let browser = workspace.canvas.add_browser(
+                "Docs".into(),
+                "https://a.test".into(),
+                "desktop".into(),
+                bounds(),
+            );
+            (terminal.id, agent.id, browser.id)
+        };
+
+        for request in [
+            Request::TerminalRemove { target: browser.to_string() },
+            Request::AgentRemove { target: browser.to_string() },
+        ] {
+            let result = run(&mut admin, request);
+            assert_eq!(result.response, Response::Err("unknown_target".into()));
+            let workspace = admin
+                .store
+                .workspaces()
+                .iter()
+                .find(|workspace| workspace.id == admin.workspace)
+                .unwrap();
+            assert!(
+                workspace.canvas.browser(browser).is_some(),
+                "a wrong-verb remove must not delete the browser"
+            );
+        }
+
+        let removed = run(&mut admin, Request::TerminalRemove { target: terminal.to_string() });
+        assert_eq!(removed.response, Response::Ok(String::new()));
+        let removed = run(&mut admin, Request::AgentRemove { target: agent.to_string() });
+        assert_eq!(removed.response, Response::Ok(String::new()));
+    }
+
     #[test]
     fn browser_new_defaults_and_unknown_client() {
         let mut admin = harness(true, false);
@@ -8463,6 +8600,290 @@ mod dispatch_tests {
             })
         });
         assert!(matches!(response, Response::Err(reason) if reason.starts_with("browser_unavailable")));
+
+        let card = vcx.update(|_, cx| {
+            view.read(cx)
+                .browsers
+                .get(&workspace.id)
+                .and_then(|cards| cards.iter().find(|(id, _)| *id == browser.id))
+                .map(|(_, card)| card.clone())
+                .expect("mounted browser card")
+        });
+        let (command_error, navigate_error) = vcx.update(|_, cx| {
+            card.update(cx, |card, cx| {
+                (
+                    card.command(BrowserOp::State).unwrap_err(),
+                    card.navigate("https://a.test".into(), cx).unwrap_err(),
+                )
+            })
+        });
+        assert!(
+            command_error.starts_with("browser_unavailable: Chromium não encontrado"),
+            "the stored detail must survive the dropped session: {command_error}"
+        );
+        assert!(
+            navigate_error.starts_with("browser_unavailable: Chromium não encontrado"),
+            "navigate must report the stored detail too: {navigate_error}"
+        );
+    }
+
+    /// Poll `browser state` until the page is ready; a launch or navigation
+    /// can outlast one State call, so retry until a deadline.
+    fn wait_for_browser_ready(
+        label: &str,
+        mut poll: impl FnMut() -> Response,
+    ) -> serde_json::Value {
+        let mut last = String::from("no reply");
+        for _ in 0..60 {
+            match poll() {
+                Response::Ok(text) => match serde_json::from_str::<serde_json::Value>(&text) {
+                    Ok(value) if value["ready"] == true => return value,
+                    Ok(value) => last = value.to_string(),
+                    Err(error) => last = format!("invalid state JSON: {error}: {text}"),
+                },
+                Response::Err(error) => last = error,
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        panic!("browser state never reported ready ({label}); last: {last}");
+    }
+
+    #[test]
+    #[ignore = "launches a real Chromium; set AURI_CHROME and run with --ignored"]
+    fn browser_live_host_round_trip() {
+        use auro::gpui::TestAppContext;
+        use base64::Engine as _;
+
+        crate::browser::discover_chrome()
+            .expect("AURI_CHROME or an installed Chrome/Chromium is required");
+        let shots = tempfile::tempdir().unwrap();
+
+        let mut store = WorkspaceStore::new();
+        let workspace = store.add("Auri".into(), WorkspaceIcon::Star, std::env::temp_dir());
+        let workspace_id = workspace.id;
+        let agent = store
+            .workspace_mut(workspace_id)
+            .unwrap()
+            .canvas
+            .add_agent(AgentKind::Claude, bounds());
+        store
+            .workspace_mut(workspace_id)
+            .unwrap()
+            .canvas
+            .set_agent_admin(agent.id, true);
+        store.workspace_mut(workspace_id).unwrap().mark_loaded();
+        let mut cx = TestAppContext::single();
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            gpui_component::theme::Theme::change(gpui_component::theme::ThemeMode::Dark, None, cx);
+        });
+        let (view, vcx) = cx.add_window_view(|window, cx| {
+            Canvas::new(store, LoadOutcome::Fresh, window.window_handle(), None, cx)
+        });
+        vcx.run_until_parked();
+        let token = vcx.update(|_, cx| {
+            view.update(cx, |canvas, _| canvas.registry.issue(workspace_id, agent.id))
+        });
+
+        let created = vcx.update(|window, cx| {
+            view.update(cx, |canvas, cx| {
+                canvas.handle_request(
+                    &token,
+                    true,
+                    Request::BrowserNew {
+                        name: Some("Live".into()),
+                        client: None,
+                        url: None,
+                    },
+                    window,
+                    cx,
+                )
+            })
+        });
+        let Response::Ok(text) = created else {
+            panic!("browser new failed: {created:?}")
+        };
+        let created: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let id: TerminalId = created["id"].as_u64().expect("browser id in the reply") as TerminalId;
+        vcx.run_until_parked();
+
+        let html = r#"<!doctype html><meta charset="utf-8"><body style="margin:0;height:3000px;background:#123456"><h1 style="color:white">live</h1></body>"#;
+        let url = format!(
+            "data:text/html;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(html)
+        );
+        let response = vcx.update(|window, cx| {
+            view.update(cx, |canvas, cx| {
+                canvas.handle_request(
+                    &token,
+                    true,
+                    Request::BrowserGoto { target: id.to_string(), url: url.clone() },
+                    window,
+                    cx,
+                )
+            })
+        });
+        let Response::Ok(reply) = response else {
+            panic!("goto failed: {response:?}")
+        };
+        let reply: serde_json::Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(
+            reply["ready"], false,
+            "goto must answer at navigation start, before the page loads"
+        );
+
+        let state = wait_for_browser_ready("after goto", || {
+            vcx.update(|window, cx| {
+                view.update(cx, |canvas, cx| {
+                    canvas.handle_request(
+                        &token,
+                        true,
+                        Request::BrowserState { target: id.to_string() },
+                        window,
+                        cx,
+                    )
+                })
+            })
+        });
+        assert_eq!(state["viewport_width"], 1440);
+
+        let desktop_path = shots.path().join("desktop.png");
+        let response = vcx.update(|window, cx| {
+            view.update(cx, |canvas, cx| {
+                canvas.handle_request(
+                    &token,
+                    true,
+                    Request::BrowserScreenshot {
+                        target: id.to_string(),
+                        path: Some(desktop_path.display().to_string()),
+                        full_page: false,
+                    },
+                    window,
+                    cx,
+                )
+            })
+        });
+        let Response::Ok(text) = response else {
+            panic!("desktop screenshot failed: {response:?}")
+        };
+        let shot: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(shot["width"], 1440);
+        assert_eq!(shot["height"], 900);
+        assert!(desktop_path.is_file());
+
+        let response = vcx.update(|window, cx| {
+            view.update(cx, |canvas, cx| {
+                canvas.handle_request(
+                    &token,
+                    true,
+                    Request::BrowserClient {
+                        target: id.to_string(),
+                        client: "pixel-8".into(),
+                    },
+                    window,
+                    cx,
+                )
+            })
+        });
+        assert!(matches!(response, Response::Ok(_)), "client switch failed: {response:?}");
+        let state = wait_for_browser_ready("after client switch", || {
+            vcx.update(|window, cx| {
+                view.update(cx, |canvas, cx| {
+                    canvas.handle_request(
+                        &token,
+                        true,
+                        Request::BrowserState { target: id.to_string() },
+                        window,
+                        cx,
+                    )
+                })
+            })
+        });
+        assert_eq!(state["viewport_width"], 412);
+
+        let phone_path = shots.path().join("phone.png");
+        let response = vcx.update(|window, cx| {
+            view.update(cx, |canvas, cx| {
+                canvas.handle_request(
+                    &token,
+                    true,
+                    Request::BrowserScreenshot {
+                        target: id.to_string(),
+                        path: Some(phone_path.display().to_string()),
+                        full_page: false,
+                    },
+                    window,
+                    cx,
+                )
+            })
+        });
+        let Response::Ok(text) = response else {
+            panic!("phone screenshot failed: {response:?}")
+        };
+        let shot: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(shot["width"], 412);
+        assert_eq!(shot["height"], 915);
+        assert!(phone_path.is_file());
+
+        let full_path = shots.path().join("full.png");
+        let response = vcx.update(|window, cx| {
+            view.update(cx, |canvas, cx| {
+                canvas.handle_request(
+                    &token,
+                    true,
+                    Request::BrowserScreenshot {
+                        target: id.to_string(),
+                        path: Some(full_path.display().to_string()),
+                        full_page: true,
+                    },
+                    window,
+                    cx,
+                )
+            })
+        });
+        let Response::Ok(text) = response else {
+            panic!("full-page screenshot failed: {response:?}")
+        };
+        let shot: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert!(
+            shot["height"].as_u64().unwrap() > 915,
+            "full page must be taller than the viewport: {shot}"
+        );
+        assert!(full_path.is_file());
+
+        let response = vcx.update(|window, cx| {
+            view.update(cx, |canvas, cx| {
+                canvas.handle_request(
+                    &token,
+                    true,
+                    Request::BrowserRemove { target: id.to_string() },
+                    window,
+                    cx,
+                )
+            })
+        });
+        assert!(matches!(response, Response::Ok(_)), "remove failed: {response:?}");
+        vcx.run_until_parked();
+        let (stored_gone, group_empty) = vcx.update(|_, cx| {
+            view.update(cx, |canvas, _| {
+                let stored_gone = canvas
+                    .store
+                    .workspaces()
+                    .iter()
+                    .find(|item| item.id == workspace_id)
+                    .unwrap()
+                    .canvas
+                    .browser(id)
+                    .is_none();
+                let group_empty = canvas
+                    .browsers
+                    .get(&workspace_id)
+                    .is_none_or(|group| group.is_empty());
+                (stored_gone, group_empty)
+            })
+        });
+        assert!(stored_gone, "the store must forget the removed browser");
+        assert!(group_empty, "the canvas must drop the live browser card");
     }
 
     #[test]

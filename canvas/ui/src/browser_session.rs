@@ -19,7 +19,7 @@ use std::io::Write as _;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
 use std::time::{Duration, Instant};
 
@@ -110,6 +110,8 @@ pub struct BrowserSession {
     /// Chromium's main process id, published by the worker after launch.
     pid: Arc<AtomicU32>,
     profile: PathBuf,
+    /// Set by [`Drop`] so a worker still inside the launch can abandon it.
+    shutdown: Arc<AtomicBool>,
 }
 
 impl BrowserSession {
@@ -135,8 +137,10 @@ impl BrowserSession {
         let (command_tx, command_rx) = mpsc::channel();
         let (done_tx, done_rx) = mpsc::channel();
         let pid = Arc::new(AtomicU32::new(0));
+        let shutdown = Arc::new(AtomicBool::new(false));
 
         let worker_pid = Arc::clone(&pid);
+        let worker_shutdown = Arc::clone(&shutdown);
         let worker_profile = profile.clone();
         let worker = std::thread::Builder::new()
             .name("auri-browser".to_string())
@@ -150,6 +154,7 @@ impl BrowserSession {
                     event_tx,
                     command_rx,
                     worker_pid,
+                    worker_shutdown,
                     done_tx,
                 )
             })?;
@@ -161,6 +166,7 @@ impl BrowserSession {
                 worker: Some(worker),
                 pid,
                 profile,
+                shutdown,
             },
             event_rx,
         ))
@@ -202,18 +208,24 @@ impl BrowserSession {
 
 impl Drop for BrowserSession {
     fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::Relaxed);
         let _ = self.send(BrowserOp::Shutdown);
         // Closing the queue also wakes a worker that is waiting on it.
         self.commands.take();
         let finished = self.done.recv_timeout(Duration::from_millis(500)).is_ok();
         if !finished {
             let pid = self.pid.load(Ordering::Relaxed);
-            if pid != 0 {
-                // A wedged Chromium cannot be asked to exit; the worker is
-                // about to lose its transport and finish on its own.
-                unsafe {
-                    libc::kill(pid as i32, libc::SIGKILL);
-                }
+            if pid == 0 {
+                // The worker is still inside the launch and has no process to
+                // signal yet. Detach instead of blocking the UI thread until
+                // the launch returns; the worker sees `shutdown`, tears the
+                // browser down and removes the profile on its own.
+                return;
+            }
+            // A wedged Chromium cannot be asked to exit; the worker is about
+            // to lose its transport and finish on its own.
+            unsafe {
+                libc::kill(pid as i32, libc::SIGKILL);
             }
         }
         if let Some(worker) = self.worker.take() {
@@ -252,10 +264,11 @@ fn worker(
     events: async_channel::Sender<BrowserEvent>,
     commands: mpsc::Receiver<Command>,
     pid: Arc<AtomicU32>,
+    shutdown: Arc<AtomicBool>,
     done: mpsc::Sender<()>,
 ) {
     if let Err(detail) = run(
-        client, url, chrome, sandbox, &profile, &events, &commands, &pid,
+        client, url, chrome, sandbox, &profile, &events, &commands, &pid, &shutdown,
     ) {
         let _ = events.force_send(BrowserEvent::Unavailable(detail.clone()));
         drain_commands(&commands, &detail);
@@ -288,7 +301,9 @@ fn run(
     events: &async_channel::Sender<BrowserEvent>,
     commands: &mpsc::Receiver<Command>,
     pid: &AtomicU32,
+    shutdown: &AtomicBool,
 ) -> Result<(), String> {
+    let navigating = Arc::new(AtomicBool::new(false));
     let options = LaunchOptions::default_builder()
         .headless(true)
         .sandbox(sandbox)
@@ -304,6 +319,16 @@ fn run(
 
     let browser =
         Browser::new(options).map_err(|error| format!("browser launch failed: {error:#}"))?;
+    // The card was removed while this launch was in flight: nobody will use
+    // the browser, so kill it now; the worker removes the profile on exit.
+    if shutdown.load(Ordering::Relaxed) {
+        if let Some(id) = browser.get_process_id() {
+            unsafe {
+                libc::kill(id as i32, libc::SIGKILL);
+            }
+        }
+        return Ok(());
+    }
     if let Some(id) = browser.get_process_id() {
         pid.store(id, Ordering::Relaxed);
     }
@@ -317,24 +342,42 @@ fn run(
         .map_err(|error| format!("browser tab failed: {error:#}"))?;
     let mut client = client;
     apply_client(&tab, client, &headless_agent)?;
-    tab.navigate_to(&url)
-        .map_err(|error| format!("browser navigation failed: {error:#}"))?;
 
     let (raw_tx, raw_rx) = mpsc::sync_channel::<(String, u32)>(4);
     let listener_tx = raw_tx.clone();
+    let listener_navigating = Arc::clone(&navigating);
     let listener: Arc<dyn EventListener<Event> + Send + Sync> = Arc::new(move |event: &Event| {
-        if let Event::PageScreencastFrame(frame) = event {
-            // Dropping stale frames is what keeps the UI responsive.
-            let _ = listener_tx.try_send((frame.params.data.clone(), frame.params.session_id));
+        match event {
+            Event::PageScreencastFrame(frame) => {
+                // Dropping stale frames is what keeps the UI responsive.
+                let _ = listener_tx.try_send((frame.params.data.clone(), frame.params.session_id));
+            }
+            // The main document finished loading, so `ready` may report true
+            // again even if the URL still lags in target info.
+            Event::PageLoadEventFired(_) => {
+                listener_navigating.store(false, Ordering::Relaxed);
+            }
+            _ => {}
         }
     });
+    // Install the listener before the first navigation so its load event is
+    // not lost; otherwise the initial snapshot would never claim ready.
     let listener = tab
         .add_event_listener(listener)
         .map_err(|error| format!("browser screencast listener failed: {error:#}"))?;
     // The pump must be the only receiver so the channel closes on teardown.
     drop(raw_tx);
 
+    // Start the screencast on the initial document so it is not racing the
+    // first navigation's target transition ("Not attached to an active
+    // page"); frames keep flowing across the navigation.
     start_screencast(&tab, client)?;
+
+    navigating.store(true, Ordering::Relaxed);
+    if let Err(error) = tab.navigate_to(&url) {
+        navigating.store(false, Ordering::Relaxed);
+        return Err(format!("browser navigation failed: {error:#}"));
+    }
 
     let pump_tab = Arc::clone(&tab);
     let pump_events = events.clone();
@@ -346,7 +389,7 @@ fn run(
     // The initial snapshot must not be dropped under a burst of frames, and
     // must never block the worker if the UI stops polling: `force_send`
     // replaces whatever is queued instead of waiting for room.
-    if let Ok(snapshot) = snapshot(&tab, client) {
+    if let Ok(snapshot) = snapshot(&tab, client, &navigating) {
         let _ = events.force_send(BrowserEvent::Snapshot(snapshot));
     }
 
@@ -366,7 +409,7 @@ fn run(
         };
         let before = poll_url.then(|| tab.get_url());
 
-        let result = handle(&tab, &mut client, &headless_agent, op);
+        let result = handle(&tab, &mut client, &headless_agent, op, &navigating);
         if result.is_ok() {
             if let Some(before) = before {
                 await_url_change(&tab, &before);
@@ -375,7 +418,7 @@ fn run(
         if let Some(reply) = reply {
             let _ = reply.send(result);
         }
-        if let Ok(snapshot) = snapshot(&tab, client) {
+        if let Ok(snapshot) = snapshot(&tab, client, &navigating) {
             let _ = events.try_send(BrowserEvent::Snapshot(snapshot));
         }
     }
@@ -388,11 +431,11 @@ fn run(
     Ok(())
 }
 
-/// Poll the tab URL for up to a second after a click or Enter. A navigation
+/// Poll the tab URL for up to 250 ms after a click or Enter. A navigation
 /// that never starts is not an error: the post-command snapshot is still
 /// useful, and a human link click may take a moment to commit.
 fn await_url_change(tab: &Tab, before: &str) {
-    for _ in 0..20 {
+    for _ in 0..5 {
         if tab.get_url() != before {
             return;
         }
@@ -476,28 +519,43 @@ fn handle(
     client: &mut &'static BrowserClient,
     headless_agent: &str,
     op: BrowserOp,
+    navigating: &AtomicBool,
 ) -> Result<BrowserOutcome, String> {
     match op {
         BrowserOp::Goto(url) => {
-            tab.navigate_to(&url)
-                .map_err(|error| format!("goto failed: {error:#}"))?;
+            navigating.store(true, Ordering::Relaxed);
+            if let Err(error) = tab.navigate_to(&url) {
+                navigating.store(false, Ordering::Relaxed);
+                return Err(format!("goto failed: {error:#}"));
+            }
         }
         BrowserOp::Back => {
-            evaluate(tab, "history.back()")?;
+            navigating.store(true, Ordering::Relaxed);
+            if let Err(error) = evaluate(tab, "history.back()") {
+                navigating.store(false, Ordering::Relaxed);
+                return Err(error);
+            }
         }
         BrowserOp::Reload => {
-            tab.reload(true, None)
-                .map_err(|error| format!("reload failed: {error:#}"))?;
+            navigating.store(true, Ordering::Relaxed);
+            if let Err(error) = tab.reload(true, None) {
+                navigating.store(false, Ordering::Relaxed);
+                return Err(format!("reload failed: {error:#}"));
+            }
         }
         BrowserOp::Stop => {
             tab.stop_loading()
                 .map_err(|error| format!("stop failed: {error:#}"))?;
+            navigating.store(false, Ordering::Relaxed);
         }
         BrowserOp::Client(next) => {
             apply_client(tab, next, headless_agent)?;
             *client = next;
-            tab.reload(true, None)
-                .map_err(|error| format!("reload failed: {error:#}"))?;
+            navigating.store(true, Ordering::Relaxed);
+            if let Err(error) = tab.reload(true, None) {
+                navigating.store(false, Ordering::Relaxed);
+                return Err(format!("reload failed: {error:#}"));
+            }
             // The frame cap is fixed when the screencast starts, so a wider
             // client needs a new one; listener and pump stay as they are.
             tab.stop_screencast()
@@ -557,7 +615,7 @@ fn handle(
                 .map_err(|error| format!("key {key} failed: {error:#}"))?;
         }
         BrowserOp::Screenshot { path, full_page } => {
-            let (width, height, snapshot) = screenshot(tab, client, &path, full_page)?;
+            let (width, height, snapshot) = screenshot(tab, client, &path, full_page, navigating)?;
             return Ok(BrowserOutcome::Screenshot {
                 path,
                 width,
@@ -566,7 +624,7 @@ fn handle(
             });
         }
         BrowserOp::State => {
-            let snapshot = snapshot(tab, client)?;
+            let snapshot = snapshot(tab, client, navigating)?;
             return Ok(BrowserOutcome::State(snapshot));
         }
         BrowserOp::Shutdown => {}
@@ -629,7 +687,19 @@ fn dispatch_touch(tab: &Tab, x: f64, y: f64, start: bool) -> Result<(), String> 
     Ok(())
 }
 
-fn snapshot(tab: &Tab, client: &BrowserClient) -> Result<BrowserSnapshot, String> {
+/// A page is ready only when the current document finished loading and no
+/// navigation this session started is still pending. Target info and
+/// `document.readyState` describe the old document until the new one commits,
+/// so the flag is what keeps `state` from claiming the previous page is ready.
+fn is_ready(document_complete: bool, navigating: bool) -> bool {
+    document_complete && !navigating
+}
+
+fn snapshot(
+    tab: &Tab,
+    client: &BrowserClient,
+    navigating: &AtomicBool,
+) -> Result<BrowserSnapshot, String> {
     let url = tab.get_url();
     let title = tab
         .get_title()
@@ -667,10 +737,13 @@ fn snapshot(tab: &Tab, client: &BrowserClient) -> Result<BrowserSnapshot, String
         viewport_height: client.height,
         scroll_x: value.get("sx").and_then(|v| v.as_f64()).unwrap_or(0.0),
         scroll_y: value.get("sy").and_then(|v| v.as_f64()).unwrap_or(0.0),
-        ready: value
-            .get("ready")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false),
+        ready: is_ready(
+            value
+                .get("ready")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+            navigating.load(Ordering::Relaxed),
+        ),
     })
 }
 
@@ -679,6 +752,7 @@ fn screenshot(
     client: &BrowserClient,
     path: &Path,
     full_page: bool,
+    navigating: &AtomicBool,
 ) -> Result<(u32, u32, BrowserSnapshot), String> {
     let (width, height) = if full_page {
         let metrics = tab
@@ -733,7 +807,7 @@ fn screenshot(
         ));
     }
 
-    Ok((png_width, png_height, snapshot(tab, client)?))
+    Ok((png_width, png_height, snapshot(tab, client, navigating)?))
 }
 
 /// Read the IHDR width and height out of a PNG file.
@@ -844,6 +918,44 @@ mod tests {
         assert!(created.is_dir());
         let mode = std::fs::metadata(created).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o700, "a created screenshot directory is private");
+    }
+
+    #[test]
+    fn ready_needs_a_complete_document_and_no_pending_navigation() {
+        assert!(is_ready(true, false));
+        assert!(!is_ready(false, false), "an incomplete document is not ready");
+        assert!(
+            !is_ready(true, true),
+            "the previous document must not report ready mid-navigation"
+        );
+        assert!(!is_ready(false, true));
+    }
+
+    #[test]
+    fn dropping_during_launch_detaches_instead_of_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let chrome = dir.path().join("slow-chrome");
+        std::fs::write(&chrome, "#!/bin/sh\nsleep 2\n").unwrap();
+        let mut perms = std::fs::metadata(&chrome).unwrap().permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
+        std::fs::set_permissions(&chrome, perms).unwrap();
+
+        let client = client_by_id("desktop").unwrap();
+        let (session, _events) = BrowserSession::spawn(
+            client,
+            "about:blank".into(),
+            chrome,
+            true,
+            dir.path().join("profile"),
+        )
+        .unwrap();
+        let started = Instant::now();
+        drop(session);
+        assert!(
+            started.elapsed() < Duration::from_millis(1500),
+            "removing a Starting card must not wait for the launch: {:?}",
+            started.elapsed()
+        );
     }
 
     #[test]
