@@ -10,9 +10,11 @@ use std::fmt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-/// One emulated viewport. Desktop profiles derive their user agent from the
-/// running Chromium; touch profiles pin a realistic iOS or Android string so
-/// sites serve their mobile layout.
+/// One emulated device profile. Desktop profiles derive their user agent from
+/// the running Chromium; touch profiles pin a realistic iOS or Android string
+/// so sites serve their mobile layout. The width/height are the profile's
+/// default card size and the initial viewport before a live card sends its
+/// actual page rectangle; the card is the source of truth for layout.
 #[derive(Clone, Copy, Debug)]
 pub struct BrowserClient {
     pub id: &'static str,
@@ -226,6 +228,81 @@ pub fn normalize_url(input: &str) -> Result<String, String> {
         }
     }
     Ok(format!("{}://{trimmed}", scheme_for_host(trimmed)))
+}
+
+/// Percent-encode a Google query. Space is `+`; only the RFC 3986 unreserved
+/// set survives, so quotes, accents and `&` cannot forge extra parameters.
+fn encode_query(input: &str) -> String {
+    let mut encoded = String::with_capacity(input.len());
+    for byte in input.as_bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                encoded.push(*byte as char)
+            }
+            b' ' => encoded.push('+'),
+            _ => {
+                use std::fmt::Write as _;
+                let _ = write!(encoded, "%{byte:02X}");
+            }
+        }
+    }
+    encoded
+}
+
+/// The URL an omnibox entry should load. A bare word, a sentence with spaces
+/// or anything that is not shaped like a host goes to Google; a URL, a bare
+/// domain and a local host:port go straight to the site. This is the one
+/// heuristic the human and the address bar share.
+pub fn omnibox_target(input: &str) -> Result<String, String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err("url is empty".to_string());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower == "about:blank"
+        || lower.starts_with("data:")
+        || lower.starts_with("localhost:")
+        || lower.starts_with("127.0.0.1:")
+        || lower.starts_with("[::1]:")
+    {
+        return normalize_url(trimmed);
+    }
+    if trimmed.chars().any(char::is_whitespace) {
+        return Ok(format!(
+            "https://www.google.com/search?q={}",
+            encode_query(trimmed)
+        ));
+    }
+    // A port is attached after the host; inspect only the host when deciding
+    // whether this is a domain. A path, query or fragment starts the tail.
+    let host_end = trimmed.find(['/', '?', '#']).unwrap_or(trimmed.len());
+    let host = &trimmed[..host_end];
+    let host = host.split_once(':').map_or(host, |(host, port)| {
+        if port.chars().all(|c| c.is_ascii_digit()) {
+            host
+        } else {
+            // A non-numeric colon is a scheme (`javascript:`) or a malformed
+            // host; let normalize_url produce the precise refusal.
+            return host;
+        }
+    });
+    let is_local = host == "localhost"
+        || host.ends_with(".local")
+        || host == "127.0.0.1"
+        || host == "::1"
+        || host.starts_with('[');
+    let is_domain = !host.is_empty()
+        && (is_local || (host.contains('.') && !host.starts_with('.') && !host.ends_with('.')));
+    if is_domain {
+        normalize_url(trimmed)
+    } else {
+        Ok(format!(
+            "https://www.google.com/search?q={}",
+            encode_query(trimmed)
+        ))
+    }
 }
 
 /// Map a window-space click onto the client viewport, accounting for the
@@ -561,6 +638,39 @@ mod tests {
             "https://myserver:8080"
         );
         assert!(normalize_url("javascript:").is_err());
+    }
+
+    #[test]
+    fn omnibox_keeps_urls_and_sends_words_to_google() {
+        assert_eq!(omnibox_target("example.com").unwrap(), "https://example.com");
+        assert_eq!(
+            omnibox_target("localhost:3000/app").unwrap(),
+            "http://localhost:3000/app"
+        );
+        assert_eq!(
+            omnibox_target("127.0.0.1:8080").unwrap(),
+            "http://127.0.0.1:8080"
+        );
+        assert_eq!(
+            omnibox_target("https://x.test/a?b=1").unwrap(),
+            "https://x.test/a?b=1"
+        );
+        assert_eq!(
+            omnibox_target("ferrugem linguagem").unwrap(),
+            "https://www.google.com/search?q=ferrugem+linguagem"
+        );
+        assert_eq!(
+            omnibox_target("como fazer café & pão?").unwrap(),
+            "https://www.google.com/search?q=como+fazer+caf%C3%A9+%26+p%C3%A3o%3F"
+        );
+        assert!(omnibox_target("").is_err());
+    }
+
+    #[test]
+    fn omnibox_does_not_turn_a_script_scheme_into_a_navigation() {
+        let target = omnibox_target("javascript:alert(1)").unwrap();
+        assert!(target.starts_with("https://www.google.com/search?q="));
+        assert!(!target.contains("javascript:"));
     }
 
     #[test]

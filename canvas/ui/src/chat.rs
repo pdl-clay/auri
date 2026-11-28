@@ -117,6 +117,7 @@ pub struct ModelInfo {
 pub enum MentionKind {
     Terminal,
     Note,
+    Browser,
     Agent,
 }
 

@@ -339,7 +339,17 @@ pub struct TerminalState {
     pub bounds: Option<CardBounds>,
 }
 
-/// Persisted embedded-browser card: its page, its client profile and geometry.
+/// One page inside a browser card. The URL is what the session navigates to
+/// when the tab is activated; the title is a display cache filled from the
+/// live snapshot. Both are persisted so restored tabs look like they did.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct BrowserTabState {
+    pub url: String,
+    #[serde(default)]
+    pub title: String,
+}
+
+/// Persisted embedded-browser card: its pages, client profile and geometry.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BrowserState {
     pub id: TerminalId,
@@ -348,6 +358,13 @@ pub struct BrowserState {
     pub url: String,
     /// Client profile the page renders with, e.g. `desktop` or a device name.
     pub client: String,
+    /// Open tabs, oldest first. Old configs have none; the card then adopts
+    /// `url` as its first tab.
+    #[serde(default)]
+    pub tabs: Vec<BrowserTabState>,
+    /// Index into `tabs` of the page the live session shows.
+    #[serde(default)]
+    pub active_tab: usize,
 }
 
 /// Framework-free canvas state: terminals, the selected terminal and id allocation.
@@ -643,7 +660,18 @@ impl CanvasState {
     ) -> BrowserState {
         let id = self.next_id;
         self.next_id += 1;
-        let browser = BrowserState { id, name, bounds, url, client };
+        let browser = BrowserState {
+            id,
+            name,
+            bounds,
+            tabs: vec![BrowserTabState {
+                url: url.clone(),
+                title: String::new(),
+            }],
+            url,
+            client,
+            active_tab: 0,
+        };
         self.browsers.push(browser.clone());
         self.selected = Some(id);
         browser
@@ -685,8 +713,47 @@ impl CanvasState {
         if browser.url == url {
             return false;
         }
-        browser.url = url;
+        browser.url = url.clone();
+        if browser.tabs.is_empty() {
+            browser.tabs.push(BrowserTabState {
+                url,
+                title: String::new(),
+            });
+            browser.active_tab = 0;
+        } else {
+            let active = browser.active_tab.min(browser.tabs.len() - 1);
+            browser.tabs[active].url = url;
+        }
         true
+    }
+
+    /// Replace the whole tab strip as one atomic edit. The persisted `url` is
+    /// always the active tab's, so a CLI `browser goto` and a restored card
+    /// agree even when the active tab moves.
+    pub fn set_browser_tabs(
+        &mut self,
+        id: TerminalId,
+        tabs: Vec<BrowserTabState>,
+        active_tab: usize,
+    ) -> bool {
+        let Some(browser) = self.browsers.iter_mut().find(|browser| browser.id == id) else {
+            return false;
+        };
+        let active_tab = if tabs.is_empty() {
+            0
+        } else {
+            active_tab.min(tabs.len() - 1)
+        };
+        let url = tabs
+            .get(active_tab)
+            .map(|tab| tab.url.clone())
+            .unwrap_or_default();
+        let changed =
+            browser.tabs != tabs || browser.active_tab != active_tab || browser.url != url;
+        browser.tabs = tabs;
+        browser.active_tab = active_tab;
+        browser.url = url;
+        changed
     }
 
     pub fn set_browser_client(&mut self, id: TerminalId, client: String) -> bool {
@@ -1283,14 +1350,40 @@ mod tests {
     }
 
     #[test]
+    fn a_browser_saved_before_tabs_adopts_its_url_as_one_tab() {
+        let json = r#"{"terminals":[],"notes":[],"agents":[],"selected":null,"next_id":2,"browsers":[{"id":1,"name":"Docs","bounds":{"x":0.0,"y":0.0,"width":960.0,"height":640.0},"url":"https://a.test","client":"desktop"}]}"#;
+        let state: CanvasState = serde_json::from_str(json).unwrap();
+        let browser = state.browser(1).unwrap();
+        assert!(browser.tabs.is_empty());
+        assert_eq!(browser.active_tab, 0);
+        assert_eq!(browser.url, "https://a.test");
+    }
+
+    #[test]
     fn browser_cards_round_trip_and_update_fields() {
         let mut canvas = CanvasState::new();
         let browser = canvas.add_browser("Docs".into(), "https://a.test".into(), "notebook".into(), CardBounds { x: 1.0, y: 2.0, width: 3.0, height: 4.0 });
+        assert_eq!(browser.tabs.len(), 1);
+        assert_eq!(browser.active_tab, 0);
         assert!(canvas.set_browser_url(browser.id, "https://b.test".into()));
+        assert_eq!(canvas.browser(browser.id).unwrap().tabs[0].url, "https://b.test");
+        assert!(canvas.set_browser_tabs(
+            browser.id,
+            vec![
+                BrowserTabState { url: "https://b.test".into(), title: "B".into() },
+                BrowserTabState { url: "https://c.test".into(), title: "C".into() },
+            ],
+            1,
+        ));
+        assert!(!canvas.set_browser_tabs(browser.id, canvas.browser(browser.id).unwrap().tabs.clone(), 1));
         assert!(canvas.set_browser_client(browser.id, "pixel-8".into()));
         let restored: CanvasState = serde_json::from_str(&serde_json::to_string(&canvas).unwrap()).unwrap();
-        assert_eq!(restored.browser(browser.id).unwrap().url, "https://b.test");
-        assert_eq!(restored.browser(browser.id).unwrap().client, "pixel-8");
+        let restored_browser = restored.browser(browser.id).unwrap();
+        assert_eq!(restored_browser.url, "https://c.test");
+        assert_eq!(restored_browser.active_tab, 1);
+        assert_eq!(restored_browser.tabs.len(), 2);
+        assert_eq!(restored_browser.tabs[0].title, "B");
+        assert_eq!(restored_browser.client, "pixel-8");
     }
 
     #[test]

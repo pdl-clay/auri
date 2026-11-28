@@ -145,6 +145,12 @@ no `auri browser connect` command: if the browser is missing from `auri list`,
 or a control verb says `permission_denied`, ask the user to draw the connection.
 A browser created by an administrator starts connected to its creator.
 
+**Tabs.** The card is a Chrome-style window. The human can open, switch and
+close tabs; every `auri browser ...` verb, including `state`, `goto`, `click`
+and `screenshot`, acts on the **active tab** only. There is no CLI verb to
+create, switch or list tabs, so do not try to reach a page that is not active;
+ask the user to activate it, or navigate the active tab where the task allows.
+
 ```sh
 auri browser new [--client ID] [--url URL] [--name N]      # admin
 auri browser remove "<address>"                            # admin
@@ -200,8 +206,12 @@ accepts `Enter`, `Tab`, `Escape`, `Backspace` and the arrow keys (`ArrowUp`,
 
 `browser clients` lists `desktop` (1440x900), `notebook` (1280x800),
 `iphone-15` (393x852), `iphone-se` (375x667), `pixel-8` (412x915) and
-`ipad-mini` (744x1133). `browser client "<address>" "<profile>"` changes the
-viewport and reloads the current page in it.
+`ipad-mini` (744x1133). The listed size is the profile's default card size; the
+**live page viewport is the card's page area**, so a 620px card lays the page out
+at 620px just like a real browser window. `browser client "<address>"
+"<profile>"` switches the profile (user agent, touch and DPR), reloads the page
+and keeps that card-sized viewport. `browser state` reports the actual viewport;
+use those width/height (not the catalog size) for coordinates and screenshots.
 
 `browser screenshot` without `--path` writes under the runtime directory
 (`$XDG_RUNTIME_DIR/auri/browser/<workspace>-<card>/shot-<ms>.png`, or the temp

@@ -24,8 +24,10 @@ use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
 use std::time::{Duration, Instant};
 
 /// How often a new frame may be acknowledged. Chromium waits for the ack
-/// before painting the next one, so this is the frame-rate cap (~12.5 fps).
-const FRAME_ACK_INTERVAL: Duration = Duration::from_millis(80);
+/// before painting the next one, so this is the frame-rate cap (60 fps).
+/// The old 80 ms cap (~12.5 fps) plus every-second-frame produced a visibly
+/// delayed page; the decode runs off the UI thread and already gates us.
+const FRAME_ACK_INTERVAL: Duration = Duration::from_millis(16);
 
 /// Full-page screenshots are capped so a pathological page cannot allocate
 /// gigabytes for one image.
@@ -170,9 +172,18 @@ pub enum BrowserOutcome {
 pub enum BrowserOp {
     Goto(String),
     Back,
+    Forward,
     Reload,
     Stop,
     Client(&'static BrowserClient),
+    /// Set the emulated page viewport to the card's page rectangle. A real
+    /// browser lays the page out at the window size; the client profile still
+    /// supplies UA, touch and DPR.
+    Viewport { width: u32, height: u32 },
+    /// Resize the captured JPEG to the card's on-screen page rectangle.
+    /// The viewport stays the card's CSS size; the capture is the physical
+    /// screen size, which keeps the decode cheap without changing the layout.
+    FrameSize { width: u32, height: u32 },
     Click {
         x: f64,
         y: f64,
@@ -430,10 +441,16 @@ fn run(
         .path(Some(chrome))
         .user_data_dir(Some(profile.to_path_buf()))
         .window_size(Some((client.width, client.height)))
+        // The crate injects `--disable-gpu` unless this is set. Google's
+        // compositing on SwiftShader was the 2 fps baseline; the host has a
+        // real GPU and headless Chrome can use it.
+        .enable_gpu(true)
         .idle_browser_timeout(Duration::from_secs(3600))
-        .args(vec![OsStr::new(
-            "--disable-blink-features=AutomationControlled",
-        )])
+        .args(vec![
+            OsStr::new("--disable-blink-features=AutomationControlled"),
+            OsStr::new("--ignore-gpu-blocklist"),
+            OsStr::new("--enable-gpu-rasterization"),
+        ])
         .build()
         .map_err(|error| format!("browser launch options: {error}"))?;
 
@@ -484,7 +501,11 @@ fn serve(
         .new_tab()
         .map_err(|error| format!("browser tab failed: {error:#}"))?;
     let mut client = client;
-    apply_client(&tab, client, &headless_agent)?;
+    // A card sends `Viewport` to match its page rectangle. Until then (and in
+    // headless session tests) the client's catalog size is the viewport.
+    let mut viewport: Option<(u32, u32)> = None;
+    let effective = viewport.unwrap_or((client.width, client.height));
+    apply_client(&tab, client, effective, &headless_agent)?;
 
     let (raw_tx, raw_rx) = mpsc::sync_channel::<(String, u32)>(4);
     let listener_tx = raw_tx.clone();
@@ -513,8 +534,10 @@ fn serve(
 
     // Start the screencast on the initial document so it is not racing the
     // first navigation's target transition ("Not attached to an active
-    // page"); frames keep flowing across the navigation.
-    start_screencast(&tab, client)?;
+    // page"); frames keep flowing across the navigation. The card replaces
+    // this initial full-viewport size with its actual display rectangle.
+    let mut frame_size = (client.width, client.height);
+    start_screencast(&tab, frame_size)?;
 
     navigating.store(true, Ordering::Relaxed);
     if let Err(error) = tab.navigate_to(&url) {
@@ -532,7 +555,12 @@ fn serve(
     // The initial snapshot must not be dropped under a burst of frames, and
     // must never block the worker if the UI stops polling: `force_send`
     // replaces whatever is queued instead of waiting for room.
-    if let Ok(snapshot) = snapshot(&tab, client, &navigating) {
+    if let Ok(snapshot) = snapshot(
+        &tab,
+        client,
+        viewport.unwrap_or((client.width, client.height)),
+        &navigating,
+    ) {
         let _ = events.force_send(BrowserEvent::Snapshot(snapshot));
     }
 
@@ -545,23 +573,27 @@ fn serve(
             break;
         }
 
-        let poll_url = match &op {
-            BrowserOp::Click { .. } | BrowserOp::ClickSelector(_) => true,
-            BrowserOp::Key(key) => key.eq_ignore_ascii_case("enter"),
-            _ => false,
-        };
-        let before = poll_url.then(|| tab.get_url());
-
-        let result = handle(&tab, &mut client, &headless_agent, op, &navigating);
-        if result.is_ok() {
-            if let Some(before) = before {
-                await_url_change(&tab, &before);
-            }
-        }
+        // No URL polling here. It delayed every click/Enter by up to 250 ms,
+        // which is exactly the input lag felt in the page. The post-command
+        // snapshot and the separate `state` verb already expose navigation.
+        let result = handle(
+            &tab,
+            &mut client,
+            &headless_agent,
+            op,
+            &navigating,
+            &mut viewport,
+            &mut frame_size,
+        );
         if let Some(reply) = reply {
             let _ = reply.send(result);
         }
-        if let Ok(snapshot) = snapshot(&tab, client, &navigating) {
+        if let Ok(snapshot) = snapshot(
+            &tab,
+            client,
+            viewport.unwrap_or((client.width, client.height)),
+            &navigating,
+        ) {
             let _ = events.try_send(BrowserEvent::Snapshot(snapshot));
         }
     }
@@ -574,25 +606,13 @@ fn serve(
     Ok(())
 }
 
-/// Poll the tab URL for up to 250 ms after a click or Enter. A navigation
-/// that never starts is not an error: the post-command snapshot is still
-/// useful, and a human link click may take a moment to commit.
-fn await_url_change(tab: &Tab, before: &str) {
-    for _ in 0..5 {
-        if tab.get_url() != before {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-}
-
-fn start_screencast(tab: &Tab, client: &BrowserClient) -> Result<(), String> {
+fn start_screencast(tab: &Tab, frame_size: (u32, u32)) -> Result<(), String> {
     tab.start_screencast(
         Some(Page::StartScreencastFormatOption::Jpeg),
-        Some(55),
-        Some(client.width),
-        Some(client.height),
-        Some(2),
+        Some(60),
+        Some(frame_size.0),
+        Some(frame_size.1),
+        None,
     )
     .map_err(|error| format!("browser screencast failed: {error:#}"))?;
     Ok(())
@@ -601,16 +621,17 @@ fn start_screencast(tab: &Tab, client: &BrowserClient) -> Result<(), String> {
 fn apply_client(
     tab: &Tab,
     client: &'static BrowserClient,
+    viewport: (u32, u32),
     headless_agent: &str,
 ) -> Result<(), String> {
     tab.call_method(Emulation::SetDeviceMetricsOverride {
-        width: client.width,
-        height: client.height,
+        width: viewport.0,
+        height: viewport.1,
         device_scale_factor: client.device_scale_factor,
         mobile: client.mobile,
         scale: None,
-        screen_width: Some(client.width),
-        screen_height: Some(client.height),
+        screen_width: Some(viewport.0),
+        screen_height: Some(viewport.1),
         position_x: None,
         position_y: None,
         dont_set_visible_size: None,
@@ -663,7 +684,10 @@ fn handle(
     headless_agent: &str,
     op: BrowserOp,
     navigating: &AtomicBool,
+    viewport: &mut Option<(u32, u32)>,
+    frame_size: &mut (u32, u32),
 ) -> Result<BrowserOutcome, String> {
+    let effective = viewport.unwrap_or((client.width, client.height));
     match op {
         BrowserOp::Goto(url) => {
             navigating.store(true, Ordering::Relaxed);
@@ -675,6 +699,13 @@ fn handle(
         BrowserOp::Back => {
             navigating.store(true, Ordering::Relaxed);
             if let Err(error) = evaluate(tab, "history.back()") {
+                navigating.store(false, Ordering::Relaxed);
+                return Err(error);
+            }
+        }
+        BrowserOp::Forward => {
+            navigating.store(true, Ordering::Relaxed);
+            if let Err(error) = evaluate(tab, "history.forward()") {
                 navigating.store(false, Ordering::Relaxed);
                 return Err(error);
             }
@@ -692,18 +723,42 @@ fn handle(
             navigating.store(false, Ordering::Relaxed);
         }
         BrowserOp::Client(next) => {
-            apply_client(tab, next, headless_agent)?;
+            let next_viewport = viewport.unwrap_or((next.width, next.height));
+            apply_client(tab, next, next_viewport, headless_agent)?;
             *client = next;
             navigating.store(true, Ordering::Relaxed);
             if let Err(error) = tab.reload(true, None) {
                 navigating.store(false, Ordering::Relaxed);
                 return Err(format!("reload failed: {error:#}"));
             }
-            // The frame cap is fixed when the screencast starts, so a wider
-            // client needs a new one; listener and pump stay as they are.
+            // The capture size is fixed when the screencast starts; the
+            // client switch needs a new one, while the frame size stays the
+            // card's display rectangle.
             tab.stop_screencast()
                 .map_err(|error| format!("browser screencast stop failed: {error:#}"))?;
-            start_screencast(tab, next)?;
+            start_screencast(tab, *frame_size)?;
+        }
+        BrowserOp::Viewport { width, height } => {
+            if width == 0 || height == 0 {
+                return Err("invalid viewport".to_string());
+            }
+            if *viewport == Some((width, height)) {
+                return Ok(BrowserOutcome::Done);
+            }
+            *viewport = Some((width, height));
+            apply_client(tab, client, (width, height), headless_agent)?;
+        }
+        BrowserOp::FrameSize { width, height } => {
+            if width == 0 || height == 0 {
+                return Err("invalid frame size".to_string());
+            }
+            if *frame_size == (width, height) {
+                return Ok(BrowserOutcome::Done);
+            }
+            *frame_size = (width, height);
+            tab.stop_screencast()
+                .map_err(|error| format!("browser screencast stop failed: {error:#}"))?;
+            start_screencast(tab, *frame_size)?;
         }
         BrowserOp::Click { x, y } => {
             if client.mobile {
@@ -723,8 +778,8 @@ fn handle(
         BrowserOp::Scroll { x, y, dx, dy } => {
             tab.call_method(Input::DispatchMouseEvent {
                 Type: Input::DispatchMouseEventTypeOption::MouseWheel,
-                x: x.unwrap_or(f64::from(client.width) / 2.0),
-                y: y.unwrap_or(f64::from(client.height) / 2.0),
+                x: x.unwrap_or(f64::from(effective.0) / 2.0),
+                y: y.unwrap_or(f64::from(effective.1) / 2.0),
                 modifiers: None,
                 timestamp: None,
                 button: None,
@@ -758,7 +813,8 @@ fn handle(
                 .map_err(|error| format!("key {key} failed: {error:#}"))?;
         }
         BrowserOp::Screenshot { path, full_page } => {
-            let (width, height, snapshot) = screenshot(tab, client, &path, full_page, navigating)?;
+            let (width, height, snapshot) =
+                screenshot(tab, client, effective, &path, full_page, navigating)?;
             return Ok(BrowserOutcome::Screenshot {
                 path,
                 width,
@@ -767,7 +823,7 @@ fn handle(
             });
         }
         BrowserOp::State => {
-            let snapshot = snapshot(tab, client, navigating)?;
+            let snapshot = snapshot(tab, client, effective, navigating)?;
             return Ok(BrowserOutcome::State(snapshot));
         }
         BrowserOp::Shutdown => {}
@@ -841,6 +897,7 @@ fn is_ready(document_complete: bool, navigating: bool) -> bool {
 fn snapshot(
     tab: &Tab,
     client: &BrowserClient,
+    viewport: (u32, u32),
     navigating: &AtomicBool,
 ) -> Result<BrowserSnapshot, String> {
     let url = tab.get_url();
@@ -876,8 +933,8 @@ fn snapshot(
         url,
         title,
         client_id: client.id.to_string(),
-        viewport_width: client.width,
-        viewport_height: client.height,
+        viewport_width: viewport.0,
+        viewport_height: viewport.1,
         scroll_x: value.get("sx").and_then(|v| v.as_f64()).unwrap_or(0.0),
         scroll_y: value.get("sy").and_then(|v| v.as_f64()).unwrap_or(0.0),
         ready: is_ready(
@@ -893,6 +950,7 @@ fn snapshot(
 fn screenshot(
     tab: &Tab,
     client: &BrowserClient,
+    viewport: (u32, u32),
     path: &Path,
     full_page: bool,
     navigating: &AtomicBool,
@@ -906,7 +964,7 @@ fn screenshot(
         let height = (size.height.ceil().max(1.0) as u32).min(MAX_FULL_PAGE_HEIGHT);
         (width, height)
     } else {
-        (client.width, client.height)
+        viewport
     };
 
     let captured = tab
@@ -950,7 +1008,11 @@ fn screenshot(
         ));
     }
 
-    Ok((png_width, png_height, snapshot(tab, client, navigating)?))
+    Ok((
+        png_width,
+        png_height,
+        snapshot(tab, client, viewport, navigating)?,
+    ))
 }
 
 /// Read the IHDR width and height out of a PNG file.
@@ -1311,6 +1373,97 @@ mod tests {
             !profile.exists(),
             "teardown must remove the temporary profile"
         );
+    }
+
+    #[test]
+    #[ignore = "requires a local Chromium; run with AURI_CHROME=... cargo test -p canvas-ui browser_session::tests::live_frame_rate_and_click_latency -- --ignored --nocapture"]
+    fn live_frame_rate_and_click_latency() {
+        let chrome = discover_chrome().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let html = r#"<!doctype html><style>@keyframes m{from{transform:translateX(0)}to{transform:translateX(400px)}}#anim{width:80px;height:80px;background:#f00;animation:m .4s linear infinite}</style><body style="height:3000px"><div id=anim></div><button style="position:absolute;left:100px;top:200px;width:200px;height:80px" onclick="document.title='CLICKED'">x</button></body>"#;
+        let url = format!(
+            "data:text/html;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(html)
+        );
+        let client = client_by_id("desktop").unwrap();
+        let (session, events) = BrowserSession::spawn(
+            client,
+            url,
+            chrome.path,
+            true,
+            dir.path().join("profile"),
+        )
+        .unwrap();
+
+        let started = Instant::now();
+        let mut frames = 0usize;
+        let mut snapshots = 0usize;
+        while started.elapsed() < Duration::from_secs(3) {
+            match events.try_recv() {
+                Ok(BrowserEvent::Frame(_)) => frames += 1,
+                Ok(BrowserEvent::Snapshot(_)) => snapshots += 1,
+                Ok(BrowserEvent::Unavailable(detail)) => panic!("browser unavailable: {detail}"),
+                Err(_) => std::thread::sleep(Duration::from_millis(5)),
+            }
+        }
+        eprintln!(
+            "full 1440 frames={frames} in 3.0s => {:.1} fps; snapshots={snapshots}",
+            frames as f64 / 3.0
+        );
+
+        session
+            .command(
+                BrowserOp::Viewport {
+                    width: 620,
+                    height: 480,
+                },
+                Duration::from_secs(3),
+            )
+            .unwrap();
+        session
+            .command(
+                BrowserOp::FrameSize {
+                    width: 620,
+                    height: 480,
+                },
+                Duration::from_secs(3),
+            )
+            .unwrap();
+        let resized_at = Instant::now();
+        let mut resized_frames = 0usize;
+        while resized_at.elapsed() < Duration::from_secs(3) {
+            match events.try_recv() {
+                Ok(BrowserEvent::Frame(_)) => resized_frames += 1,
+                Ok(BrowserEvent::Snapshot(_)) => {}
+                Ok(BrowserEvent::Unavailable(detail)) => panic!("browser unavailable: {detail}"),
+                Err(_) => std::thread::sleep(Duration::from_millis(5)),
+            }
+        }
+        eprintln!(
+            "display 620x480 frames={resized_frames} in 3.0s => {:.1} fps",
+            resized_frames as f64 / 3.0
+        );
+
+        let before = Instant::now();
+        let click = session
+            .command(
+                BrowserOp::Click {
+                    x: 200.0,
+                    y: 240.0,
+                },
+                Duration::from_secs(3),
+            )
+            .unwrap();
+        eprintln!(
+            "click latency={:?} outcome={:?}",
+            before.elapsed(),
+            click
+        );
+        let state = session
+            .command(BrowserOp::State, Duration::from_secs(3))
+            .unwrap();
+        eprintln!("state after click={state:?}");
+        assert!(matches!(state, BrowserOutcome::State(s) if s.title == "CLICKED"));
     }
 }
 

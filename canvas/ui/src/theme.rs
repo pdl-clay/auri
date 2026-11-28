@@ -234,9 +234,40 @@ pub const AGENT_TILE_SIZE: f32 = 32.;
 /// Small admin/member badge after the agent name in the card header.
 pub const AGENT_ROLE_ICON: f32 = 12.;
 
-// Embedded browser card: one address row under a normal card header, and the
-// default desktop/mobile card sizes used when a card is created.
-pub const BROWSER_ADDRESS_HEIGHT: f32 = 28.0;
+// Embedded browser card. The chrome follows Chrome's dark theme: a tab strip,
+// a toolbar and an omnibox over a white page; the app's brass selection stays
+// outside the window so "app card" and "browser window" never read as one.
+pub const CHROME_TAB_STRIP_BG: u32 = 0x202124;
+pub const CHROME_TAB_ACTIVE_BG: u32 = 0x35363A;
+pub const CHROME_TAB_INACTIVE_BG: u32 = 0x292A2D;
+pub const CHROME_TAB_HOVER_BG: u32 = 0x3C4043;
+pub const CHROME_TOOLBAR_BG: u32 = 0x35363A;
+pub const CHROME_OMNIBOX_BG: u32 = 0x202124;
+pub const CHROME_OMNIBOX_BORDER: u32 = 0x5F6368;
+pub const CHROME_TEXT: u32 = 0xF1F3F4;
+pub const CHROME_TEXT_MUTED: u32 = 0x9AA0A6;
+pub const CHROME_TEXT_DIM: u32 = 0xBDC1C6;
+pub const CHROME_CLIENT_BG: u32 = 0x292A2D;
+pub const CHROME_PAGE_BG: u32 = 0xFFFFFF;
+pub const CHROME_PAGE_TEXT: u32 = 0x202124;
+pub const CHROME_PAGE_MUTED: u32 = 0x5F6368;
+pub const CHROME_ERROR_TEXT: u32 = 0xF28B82;
+pub const CHROME_BLUE: u32 = 0x8AB4F8;
+pub const CHROME_TAB_STRIP_HEIGHT: f32 = 36.0;
+pub const CHROME_TAB_HEIGHT: f32 = 30.0;
+pub const CHROME_TOOLBAR_HEIGHT: f32 = 44.0;
+pub const CHROME_HEIGHT: f32 = CHROME_TAB_STRIP_HEIGHT + CHROME_TOOLBAR_HEIGHT;
+pub const CHROME_TAB_RADIUS: f32 = 8.0;
+pub const CHROME_TAB_MIN_WIDTH: f32 = 64.0;
+pub const CHROME_TAB_MAX_WIDTH: f32 = 180.0;
+pub const CHROME_NAV_BUTTON: f32 = 28.0;
+pub const CHROME_OMNIBOX_HEIGHT: f32 = 32.0;
+pub const CHROME_CLIENT_HEIGHT: f32 = 28.0;
+pub const CHROME_ICON: f32 = 16.0;
+pub const CHROME_ICON_SMALL: f32 = 12.0;
+pub const CHROME_CLOSE_SIZE: f32 = 18.0;
+
+// Default desktop/mobile card sizes used when a card is created.
 pub const BROWSER_MOBILE_WIDTH: f32 = 380.0;
 pub const BROWSER_MOBILE_HEIGHT: f32 = 720.0;
 pub const BROWSER_DESKTOP_WIDTH: f32 = 960.0;

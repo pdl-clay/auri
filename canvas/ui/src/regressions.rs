@@ -2293,6 +2293,245 @@ fn unavailable_browser_card_renders_the_binary_hint() {
     assert_eq!(name, "Docs", "the header shows the persisted card name");
 }
 
+/// Tabs are card state even when Chromium never starts: the strip must be
+/// able to add, switch and close pages without a live session.
+#[test]
+fn browser_tabs_add_switch_and_close_without_a_live_session() {
+    use crate::canvas::Canvas;
+    use crate::config::LoadOutcome;
+
+    let mut cx = cross_test_cx();
+    let mut store = WorkspaceStore::new();
+    let workspace = store.add("A".into(), WorkspaceIcon::Star, std::env::temp_dir());
+    let browser = store
+        .workspace_mut(workspace.id)
+        .unwrap()
+        .canvas
+        .add_browser(
+            "Docs".into(),
+            "https://a.test".into(),
+            "desktop".into(),
+            CardBounds {
+                x: 0.0,
+                y: 0.0,
+                width: 960.0,
+                height: 640.0,
+            },
+        );
+    let (view, vcx) = cx.add_window_view(|window, cx| {
+        Canvas::new(
+            store.clone(),
+            LoadOutcome::Loaded,
+            window.window_handle(),
+            None,
+            cx,
+        )
+    });
+    vcx.update(|_window, cx| {
+        view.update(cx, |canvas, cx| {
+            test_support::mount_unavailable_browser_for_test(canvas, workspace.id, browser.id, cx);
+        });
+    });
+    vcx.run_until_parked();
+    let card = vcx.update(|_, cx| {
+        view.read(cx)
+            .browser_card_for_test(workspace.id, browser.id)
+            .unwrap()
+    });
+
+    vcx.update(|_window, cx| {
+        card.update(cx, |card, cx| {
+            card.new_tab_for_test(cx);
+            assert_eq!(card.tabs_for_test().len(), 2);
+            assert_eq!(card.active_tab_for_test(), 1);
+            assert_eq!(card.tabs_for_test()[1].0, "https://www.google.com/");
+
+            card.select_tab_for_test(0, cx);
+            assert_eq!(card.active_tab_for_test(), 0);
+            assert_eq!(card.tabs_for_test()[0].0, "https://a.test");
+
+            card.close_tab_for_test(1, cx);
+            assert_eq!(card.tabs_for_test().len(), 1);
+            assert_eq!(card.active_tab_for_test(), 0);
+
+            card.new_tab_for_test(cx);
+            card.close_tab_for_test(1, cx);
+            assert_eq!(card.tabs_for_test().len(), 1);
+            assert_eq!(card.active_tab_for_test(), 0);
+        });
+    });
+}
+
+/// The client chip used to be a split button: the "Computador" label did
+/// nothing and only the tiny caret opened the menu. Clicking the label itself
+/// must build the menu.
+#[test]
+fn clicking_the_client_chip_opens_its_menu() {
+    use auro::gpui::Modifiers;
+
+    use crate::canvas::Canvas;
+    use crate::config::LoadOutcome;
+
+    let mut cx = cross_test_cx();
+    let mut store = WorkspaceStore::new();
+    let workspace = store.add("A".into(), WorkspaceIcon::Star, std::env::temp_dir());
+    let browser = store
+        .workspace_mut(workspace.id)
+        .unwrap()
+        .canvas
+        .add_browser(
+            "Docs".into(),
+            "https://a.test".into(),
+            "desktop".into(),
+            CardBounds {
+                x: 0.0,
+                y: 0.0,
+                width: 960.0,
+                height: 640.0,
+            },
+        );
+    let (view, vcx) = cx.add_window_view(|window, cx| {
+        Canvas::new(
+            store.clone(),
+            LoadOutcome::Loaded,
+            window.window_handle(),
+            None,
+            cx,
+        )
+    });
+    vcx.update(|_window, cx| {
+        view.update(cx, |canvas, cx| {
+            test_support::mount_unavailable_browser_for_test(canvas, workspace.id, browser.id, cx);
+        });
+    });
+    vcx.run_until_parked();
+    let card = vcx.update(|_, cx| {
+        view.read(cx)
+            .browser_card_for_test(workspace.id, browser.id)
+            .unwrap()
+    });
+    let chip = vcx
+        .debug_bounds("browser-client")
+        .expect("the client chip is painted");
+
+    vcx.simulate_click(chip.center(), Modifiers::none());
+    vcx.run_until_parked();
+
+    let opened = vcx.read(|cx| card.read(cx).client_menu_built_for_test());
+    assert!(opened, "the whole client chip must open the profile menu");
+}
+
+/// A new tab opens Google but the omnibox must be empty and focused. A
+/// prefilled URL makes the next typed word append to the URL instead of
+/// becoming a Google search.
+#[test]
+fn a_new_tab_focuses_an_empty_omnibox() {
+    use crate::canvas::Canvas;
+    use crate::config::LoadOutcome;
+
+    let mut cx = cross_test_cx();
+    let mut store = WorkspaceStore::new();
+    let workspace = store.add("A".into(), WorkspaceIcon::Star, std::env::temp_dir());
+    let browser = store
+        .workspace_mut(workspace.id)
+        .unwrap()
+        .canvas
+        .add_browser(
+            "Docs".into(),
+            "https://a.test".into(),
+            "desktop".into(),
+            CardBounds {
+                x: 0.0,
+                y: 0.0,
+                width: 960.0,
+                height: 640.0,
+            },
+        );
+    let (view, vcx) = cx.add_window_view(|window, cx| {
+        Canvas::new(
+            store.clone(),
+            LoadOutcome::Loaded,
+            window.window_handle(),
+            None,
+            cx,
+        )
+    });
+    vcx.update(|_window, cx| {
+        view.update(cx, |canvas, cx| {
+            test_support::mount_unavailable_browser_for_test(canvas, workspace.id, browser.id, cx);
+        });
+    });
+    vcx.run_until_parked();
+    let card = vcx.update(|_, cx| {
+        view.read(cx)
+            .browser_card_for_test(workspace.id, browser.id)
+            .unwrap()
+    });
+
+    vcx.update(|window, cx| {
+        card.update(cx, |card, cx| {
+            card.new_tab_clears_address_for_test(window, cx)
+        });
+    });
+    vcx.run_until_parked();
+
+    let (value, tab_url, active) = vcx.read(|cx| {
+        let card = card.read(cx);
+        (
+            card.address_value_for_test(cx),
+            card.tabs_for_test()[card.active_tab_for_test()].0.clone(),
+            card.active_tab_for_test(),
+        )
+    });
+    assert_eq!(value, "", "the new-tab omnibox must start empty");
+    assert_eq!(tab_url, "https://www.google.com/");
+    assert_eq!(active, 1);
+}
+
+/// At the 240 px minimum the URL field, profile chip and new-tab control must
+/// all still be painted inside the card; the old labelled chip swallowed the
+/// omnibox and clipped the plus.
+#[test]
+fn narrow_browser_keeps_address_client_and_new_tab_reachable() {
+    use crate::canvas::Canvas;
+    use crate::config::LoadOutcome;
+
+    let mut cx = cross_test_cx();
+    let mut store = WorkspaceStore::new();
+    let workspace = store.add("A".into(), WorkspaceIcon::Star, std::env::temp_dir());
+    let browser = store.workspace_mut(workspace.id).unwrap().canvas.add_browser(
+        "Docs".into(),
+        "https://a.test".into(),
+        "desktop".into(),
+        CardBounds { x: 0.0, y: 0.0, width: 240.0, height: 200.0 },
+    );
+    let (view, vcx) = cx.add_window_view(|window, cx| {
+        Canvas::new(store.clone(), LoadOutcome::Loaded, window.window_handle(), None, cx)
+    });
+    vcx.update(|_window, cx| {
+        view.update(cx, |canvas, cx| {
+            test_support::mount_unavailable_browser_for_test(canvas, workspace.id, browser.id, cx);
+        });
+    });
+    vcx.run_until_parked();
+
+    let card = vcx.debug_bounds("browser-card").expect("the card paints");
+    let address = vcx.debug_bounds("browser-address").expect("the omnibox paints");
+    let client = vcx.debug_bounds("browser-client").expect("the client chip paints");
+    let new_tab = vcx.debug_bounds("browser-new-tab").expect("the plus paints");
+    let card_right = f32::from(card.origin.x) + f32::from(card.size.width);
+    assert!(
+        f32::from(address.size.width) >= 40.0,
+        "the omnibox must keep a usable width at 240 px: {address:?}"
+    );
+    for (name, bounds) in [("client", client), ("new tab", new_tab)] {
+        assert!(
+            f32::from(bounds.origin.x) + f32::from(bounds.size.width) <= card_right + 2.0,
+            "the {name} control must stay inside the card: {bounds:?} card_right={card_right}"
+        );
+    }
+}
+
 /// Each screencast frame replaces the previous texture; the old one must be
 /// released as soon as it is displaced, not left in the sprite atlas forever.
 #[test]

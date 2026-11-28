@@ -190,6 +190,45 @@ pub fn run() {
             ("pause.svg", include_bytes!("../../icons/pause.svg")),
             ("send.svg", include_bytes!("../../icons/send.svg")),
             (
+                "chrome-back.svg",
+                include_bytes!("../../icons/chrome-back.svg"),
+            ),
+            (
+                "chrome-forward.svg",
+                include_bytes!("../../icons/chrome-forward.svg"),
+            ),
+            (
+                "chrome-reload.svg",
+                include_bytes!("../../icons/chrome-reload.svg"),
+            ),
+            (
+                "chrome-stop.svg",
+                include_bytes!("../../icons/chrome-stop.svg"),
+            ),
+            (
+                "chrome-monitor.svg",
+                include_bytes!("../../icons/chrome-monitor.svg"),
+            ),
+            (
+                "chrome-phone.svg",
+                include_bytes!("../../icons/chrome-phone.svg"),
+            ),
+            (
+                "chrome-chevron-down.svg",
+                include_bytes!("../../icons/chrome-chevron-down.svg"),
+            ),
+            (
+                "chrome-lock.svg",
+                include_bytes!("../../icons/chrome-lock.svg"),
+            ),
+            // gpui-component's Button caret and PopupMenu checked marker use
+            // these asset paths; without them the menu chrome renders blank.
+            (
+                "icons/chevron-down.svg",
+                include_bytes!("../../icons/chrome-chevron-down.svg"),
+            ),
+            ("icons/check.svg", include_bytes!("../../icons/check.svg")),
+            (
                 "bubble-tail-left.svg",
                 include_bytes!("../../icons/bubble-tail-left.svg"),
             ),

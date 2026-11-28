@@ -317,3 +317,91 @@ chamada.
 2. **"Clientes":** perfis de dispositivo selecionáveis por cartão, como
    descrito. A autorização de quem dirige continua sendo o grafo de conexões
    + papel de administrador.
+
+## Extensão 2026-11-27: abas e chrome do Chrome (v0.1.6)
+
+Pedido literal: *"quero que fique a forma como nós navegamos na internet bem
+parecida com a forma que é o Google Chrome, com o sistema de tabs, com os
+botões bem parecidos... E quando eu dou enter em uma pesquisa ele pode usar o
+Google."*
+
+Esta extensão substitui os itens de "primeiro corte" que negavam abas e barra
+de endereço. O que mudou:
+
+- **Aparência.** O cartão é uma janela do Chrome no tema escuro: faixa de abas
+  `#202124`, aba ativa `#35363a`, barra `#35363a`, omnibox `#202124`, página
+  branca. A borda tracejada de seleção do Auri fica por fora; o mundo do Chrome
+  não invade a linguagem do canvas. Tokens em `ui/src/theme.rs`
+  (`CHROME_*`).
+- **Abas.** `BrowserTabState { url, title }`, `BrowserState.tabs` e
+  `active_tab` são persistidos. A faixa tem abas, fechar por aba, nova aba (que
+  já abre o Google e foca a omnibox) e fechar a janela. Fechar a última aba
+  fecha o cartão. O título vem do snapshot ao vivo e volta para o host quando a
+  página não tem título.
+- **Um Chromium, uma aba ativa.** O cartão mantém uma única sessão headless. A
+  aba ativa é a página viva; trocar de aba navega para a URL da aba escolhida.
+  Isso preserva o custo de um navegador por cartão e mantém o CLI simples: os
+  verbos `auri browser ...` sempre agem na aba ativa. Abas inativas guardam
+  URL, título e a última página visitada, não um renderer vivo.
+- **Omnibox inteligente.** Texto que não é URL/host vai para
+  `https://www.google.com/search?q=...` (percent-encoding RFC 3986). Domínios,
+  `localhost:porta`, IPs e esquemas permitidos vão direto. Esquemas perigosos
+  nunca viram navegação. O botão único de recarregar vira parar durante o load.
+- **Voltar/avançar.** `BrowserOp::Forward` foi adicionado ao worker para o
+  botão de avançar; o histórico é o da sessão única.
+- **Cliente.** O chip do perfil (ex.: "Computador") abre o menu pelo chip
+  inteiro, não só pelo caret; trocar o cliente recarrega a aba ativa e persiste
+  a escolha.
+- **Menções e lista.** O picker `@` do chat agora inclui `MentionKind::Browser`
+  para um cartão de navegador conectado; `auri list` já listava o browser, mas
+  o teste real com um agente normal conectado confirma a linha e a autorização
+  de controle. Um browser só entra se houver aresta local; é local ao
+  workspace.
+- **Entrada humana.** O clique e o scroll do humano no cartão usam
+  `BrowserCard::body_rect`, que agora soma `Canvas::stage_left` (a largura do
+  drawer) ao retângulo local do `CardFrame`. Sem isso, o mouse mandava
+  coordenadas deslocadas ~224 px e a página não recebia clique nem roda. O
+  teste live `browser_live_human_click_and_scroll_reach_the_page` clica um
+  botão real e rola uma página alta.
+- **CLI do agente.** O agente usa o `auri` do `PATH`; o app de desenvolvimento
+  precisa do CLI da mesma build. O CLI antigo respondia "unknown or incomplete
+  command" para `browser goto`; o release/debug correspondente foi instalado em
+  `/home/pdl/.local/bin/auri`.
+- **Reentrância.** `BrowserCard::navigate` não persiste mais o store por conta
+  própria: quando o host o chama de dentro de `Canvas::update`, um
+  `canvas.update` aninhado panicava ("already being updated"). A navegação do
+  CLI persiste via host; a do humano persiste depois, no handler da omnibox.
+- **Performance da página.** O estado anterior media 2,0 fps e 599 ms de clique
+  em um Chromium headless: o crate injetava `--disable-gpu`, o screencast
+  esperava 80 ms por ack e pulava um frame em dois, e cada clique/Enter ainda
+  esperava até 250 ms pelo URL. Agora o GPU é habilitado, o ack é 16 ms, não há
+  frame skip, a captura é feita no retângulo do cartão, e o clique não espera
+  navegação. O teste live `live_frame_rate_and_click_latency` mede o antes e o
+  depois (aprox. 2→9 fps no cartão de 620 px e 599→~250-390 ms no clique).
+- **Viewport = cartão.** A página é leiauteada no tamanho real do corpo do
+  cartão (a janela do navegador), não em 1440 px encolhidos. O perfil de cliente
+  (`desktop`, `iphone-15`, ...) fornece user agent, touch e DPR; a largura/altura
+  do catálogo é só o tamanho default do cartão/emulação inicial. `Viewport` e
+  `FrameSize` são ops internos do worker; `browser state` e screenshots usam o
+  viewport real. O teste live do host passou a esperar a viewport do cartão.
+- **Testes.** `browser::tests::omnibox_*`, round-trip de abas em
+  `canvas-types`, `browser_tabs_add_switch_and_close_without_a_live_session`,
+  `clicking_the_client_chip_opens_its_menu` (o chip inteiro, não o caret),
+  `a_new_tab_focuses_an_empty_omnibox`,
+  `a_normal_agent_with_a_browser_edge_lists_and_reaches_it` e os testes live
+  `browser_live_human_click_and_scroll_reach_the_page` (ponteiro humano),
+  `browser_live_host_round_trip` (clique/roda pelo caminho do CLI do agente) e
+  `live_frame_rate_and_click_latency` (diagnóstico de fps/latência).
+  O teste de render do cartão indisponível continua cobrindo `browser-title`,
+  `browser-body` e `browser-unavailable`.
+- **Teto conhecido.** O screencast JPEG do Chromium headless ainda limita a
+  página a ~9 fps no teste de animação contínua (a UI nativa e o terminal são
+  independentes). Para 60 fps como um navegador nativo, a próxima decisão é de
+  arquitetura: Chrome headful em um display virtual/offscreen, uma janela real
+  do Chrome para o humano, ou uma webview nativa — não mais um ajuste de
+  constante no screencast.
+
+Limitação declarada: não há abas em paralelo com renderers independentes. O
+custo de memória/CPU de N Chromiums não entra neste corte; se o uso pedir abas
+realmente vivas ao mesmo tempo, o próximo passo é um contexto por aba dentro do
+mesmo browser ou um pool com orçamento.

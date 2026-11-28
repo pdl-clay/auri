@@ -750,7 +750,8 @@ fn mention_rank(kind: MentionKind) -> u8 {
     match kind {
         MentionKind::Terminal => 0,
         MentionKind::Note => 1,
-        MentionKind::Agent => 2,
+        MentionKind::Browser => 2,
+        MentionKind::Agent => 3,
     }
 }
 
@@ -796,6 +797,24 @@ fn mention_for(
                     insert,
                     name,
                     detail: detail(&format!("Agente #{id}")),
+                })
+            } else if let Some(browser) = workspace.canvas.browser(id) {
+                // Browsers are local to their canvas, so a cross-workspace
+                // edge is not a usable browser mention even if one was drawn.
+                if remote {
+                    return None;
+                }
+                let name = if browser.name.trim().is_empty() {
+                    format!("Navegador {id}")
+                } else {
+                    browser.name.clone()
+                };
+                let client = browser::resolve_client(&browser.client);
+                Some(CanvasMention {
+                    kind: MentionKind::Browser,
+                    insert: format!("@{name} (#{id})"),
+                    name,
+                    detail: format!("Navegador #{id} · {}", client.label),
                 })
             } else {
                 let terminal = workspace
@@ -3379,6 +3398,13 @@ impl Canvas {
         cx.notify();
     }
 
+    /// Window-space x where the card stage begins. `CardFrame::screen_rect`
+    /// is stage-local, while pointer events arrive in window space; cards that
+    /// map a page click must add this offset.
+    pub(crate) fn stage_left(&self, cx: &App) -> f32 {
+        self.drawer.read(cx).drawer_width()
+    }
+
     fn finish_store_change(&mut self, cx: &mut Context<Self>) {
         self.sync_card_numbers(cx);
         self.persist_store(cx);
@@ -5006,6 +5032,27 @@ impl Canvas {
             .store
             .workspace_mut(workspace)
             .is_some_and(|state| state.canvas.set_browser_url(id, url));
+        if changed {
+            self.finish_store_change(cx);
+        }
+    }
+
+    /// Persist the whole tab strip after a user action (new, close, switch,
+    /// navigation) or a snapshot that changed the active page's title/URL.
+    /// The stored `url` follows the active tab so the CLI verb and the card
+    /// never disagree about which page is targeted.
+    pub fn persist_browser_tabs(
+        &mut self,
+        workspace: WorkspaceId,
+        id: TerminalId,
+        tabs: Vec<canvas_types::BrowserTabState>,
+        active_tab: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let changed = self
+            .store
+            .workspace_mut(workspace)
+            .is_some_and(|state| state.canvas.set_browser_tabs(id, tabs, active_tab));
         if changed {
             self.finish_store_change(cx);
         }
@@ -8503,6 +8550,60 @@ mod dispatch_tests {
     }
 
     #[test]
+    fn a_normal_agent_with_a_browser_edge_lists_and_reaches_it() {
+        let mut h = harness(false, false);
+        let browser = h
+            .store
+            .workspace_mut(h.workspace)
+            .unwrap()
+            .canvas
+            .add_browser(
+                "Navegador".into(),
+                "https://a.test".into(),
+                "desktop".into(),
+                bounds(),
+            );
+        h.store
+            .workspace_mut(h.workspace)
+            .unwrap()
+            .canvas
+            .connect(h.caller, ConnectionTarget::Card(browser.id));
+
+        let outcome = run(&mut h, Request::List);
+        let Response::Ok(text) = outcome.response else {
+            panic!("list failed: {:?}", outcome.response)
+        };
+        assert!(
+            text.lines().any(|line| {
+                line.starts_with(&format!("browser {}", browser.id))
+                    && line.contains("Navegador")
+                    && line.contains("desktop")
+            }),
+            "a connected normal agent must see the browser: {text}"
+        );
+
+        // The same edge authorizes a control verb. This dispatch path has no
+        // live Canvas entities, so check the permission decision directly.
+        let workspace = h
+            .store
+            .workspaces()
+            .iter()
+            .find(|workspace| workspace.id == h.workspace)
+            .unwrap();
+        let action = action_for_request(
+            &h.store,
+            workspace,
+            &Request::BrowserState { target: browser.id.to_string() },
+        );
+        let principal = Principal::from(workspace.canvas.agent(h.caller).unwrap());
+        assert_eq!(
+            authorize(workspace, Some(&principal), &action),
+            Ok(()),
+            "the browser edge must authorize the control verb"
+        );
+    }
+
+    #[test]
     fn browser_remove_refuses_a_non_browser_target() {
         let mut admin = harness(true, false);
         let target = admin.target.to_string();
@@ -8707,7 +8808,7 @@ mod dispatch_tests {
         let id: TerminalId = created["id"].as_u64().expect("browser id in the reply") as TerminalId;
         vcx.run_until_parked();
 
-        let html = r#"<!doctype html><meta charset="utf-8"><body style="margin:0;height:3000px;background:#123456"><h1 style="color:white">live</h1></body>"#;
+        let html = r#"<!doctype html><meta charset="utf-8"><body style="margin:0;height:3000px;background:#123456"><h1 style="color:white">live</h1><button style="position:absolute;left:100px;top:200px;width:300px;height:100px" onclick="document.title='HOSTCLICK'">click</button></body>"#;
         let url = format!(
             "data:text/html;base64,{}",
             base64::engine::general_purpose::STANDARD.encode(html)
@@ -8745,7 +8846,99 @@ mod dispatch_tests {
                 })
             })
         });
-        assert_eq!(state["viewport_width"], 1440);
+        assert_eq!(state["viewport_width"], 960);
+        assert_eq!(state["viewport_height"], 560);
+
+        // The agent's CLI click and scroll use these same host requests, not
+        // the card's human pointer handlers.
+        let response = vcx.update(|window, cx| {
+            view.update(cx, |canvas, cx| {
+                canvas.handle_request(
+                    &token,
+                    true,
+                    Request::BrowserClick {
+                        target: id.to_string(),
+                        x: Some(250.0),
+                        y: Some(250.0),
+                        selector: None,
+                    },
+                    window,
+                    cx,
+                )
+            })
+        });
+        assert!(matches!(response, Response::Ok(_)), "agent click failed: {response:?}");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let state = wait_for_browser_ready("after agent click", || {
+                vcx.update(|window, cx| {
+                    view.update(cx, |canvas, cx| {
+                        canvas.handle_request(
+                            &token,
+                            true,
+                            Request::BrowserState { target: id.to_string() },
+                            window,
+                            cx,
+                        )
+                    })
+                })
+            });
+            if state["title"] == "HOSTCLICK" {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "agent click never changed the page title: {state}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            vcx.run_until_parked();
+        }
+
+        let response = vcx.update(|window, cx| {
+            view.update(cx, |canvas, cx| {
+                canvas.handle_request(
+                    &token,
+                    true,
+                    Request::BrowserScroll {
+                        target: id.to_string(),
+                        x: Some(720.0),
+                        y: Some(450.0),
+                        dx: 0.0,
+                        dy: 600.0,
+                    },
+                    window,
+                    cx,
+                )
+            })
+        });
+        assert!(matches!(response, Response::Ok(_)), "agent scroll failed: {response:?}");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let state = wait_for_browser_ready("after agent scroll", || {
+                vcx.update(|window, cx| {
+                    view.update(cx, |canvas, cx| {
+                        canvas.handle_request(
+                            &token,
+                            true,
+                            Request::BrowserState { target: id.to_string() },
+                            window,
+                            cx,
+                        )
+                    })
+                })
+            });
+            if state["scroll_y"].as_f64().is_some_and(|value| value > 0.0) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "agent scroll never moved the page: {state}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            vcx.run_until_parked();
+        }
 
         // The live card's Chromium PID pins the process-death assertions below.
         let pid = vcx.update(|_, cx| {
@@ -8777,8 +8970,8 @@ mod dispatch_tests {
             panic!("desktop screenshot failed: {response:?}")
         };
         let shot: serde_json::Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(shot["width"], 1440);
-        assert_eq!(shot["height"], 900);
+        assert_eq!(shot["width"], 960);
+        assert_eq!(shot["height"], 560);
         assert!(desktop_path.is_file());
 
         let response = vcx.update(|window, cx| {
@@ -8809,7 +9002,8 @@ mod dispatch_tests {
                 })
             })
         });
-        assert_eq!(state["viewport_width"], 412);
+        assert_eq!(state["viewport_width"], 960);
+        assert_eq!(state["viewport_height"], 560);
 
         let phone_path = shots.path().join("phone.png");
         let response = vcx.update(|window, cx| {
@@ -8831,8 +9025,8 @@ mod dispatch_tests {
             panic!("phone screenshot failed: {response:?}")
         };
         let shot: serde_json::Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(shot["width"], 412);
-        assert_eq!(shot["height"], 915);
+        assert_eq!(shot["width"], 960);
+        assert_eq!(shot["height"], 560);
         assert!(phone_path.is_file());
 
         let full_path = shots.path().join("full.png");
@@ -8856,7 +9050,7 @@ mod dispatch_tests {
         };
         let shot: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert!(
-            shot["height"].as_u64().unwrap() > 915,
+            shot["height"].as_u64().unwrap() > 560,
             "full page must be taller than the viewport: {shot}"
         );
         assert!(full_path.is_file());
@@ -9017,6 +9211,154 @@ mod dispatch_tests {
                 .is_none_or(|group| group.is_empty())
         });
         assert!(empty, "the live menu browser must be gone");
+    }
+
+    #[test]
+    #[ignore = "launches a real Chromium; set AURI_CHROME and run with --ignored"]
+    fn browser_live_human_click_and_scroll_reach_the_page() {
+        use auro::gpui::{
+            Modifiers, Point, ScrollDelta, ScrollWheelEvent, TestAppContext, TouchPhase, point, px,
+        };
+        use base64::Engine as _;
+
+        crate::browser::discover_chrome()
+            .expect("AURI_CHROME or an installed Chrome/Chromium is required");
+
+        let mut store = WorkspaceStore::new();
+        let workspace = store.add("Auri".into(), WorkspaceIcon::Star, std::env::temp_dir());
+        let workspace_id = workspace.id;
+        store.workspace_mut(workspace_id).unwrap().mark_loaded();
+        let mut cx = TestAppContext::single();
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            gpui_component::theme::Theme::change(gpui_component::theme::ThemeMode::Dark, None, cx);
+        });
+        let (view, vcx) = cx.add_window_view(|window, cx| {
+            Canvas::new(store, LoadOutcome::Fresh, window.window_handle(), None, cx)
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            view.update(cx, |canvas, cx| canvas.add_browser(window, cx));
+        });
+        vcx.run_until_parked();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let (card, viewport) = loop {
+            let found = vcx.update(|_, cx| {
+                view.read(cx)
+                    .browsers
+                    .get(&workspace_id)
+                    .and_then(|group| group.first())
+                    .map(|(_, card)| {
+                        let card = card.clone();
+                        let viewport = card.read(cx).snapshot().map(|snapshot| {
+                            (snapshot.viewport_width, snapshot.viewport_height)
+                        });
+                        (card, viewport)
+                    })
+            });
+            if let Some((card, Some(viewport))) = found {
+                break (card, viewport);
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the browser card never published a viewport"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            vcx.run_until_parked();
+        };
+
+        let html = r#"<!doctype html><style>html,body{margin:0}body{height:1800px}button{position:absolute;left:40px;top:40px;width:200px;height:100px}</style><button onclick="document.title='CLICKED'">click</button>"#;
+        let url = format!(
+            "data:text/html;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(html)
+        );
+        vcx.update(|_, cx| {
+            card.update(cx, |card, cx| {
+                card.navigate(url, cx).expect("the card must navigate to the fixture");
+            });
+        });
+        vcx.run_until_parked();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        loop {
+            let state = vcx.update(|_, cx| {
+                card.update(cx, |card, _| card.command(BrowserOp::State))
+            });
+            if let Ok(BrowserOutcome::State(snapshot)) = state
+                && snapshot.ready
+                && snapshot.url.starts_with("data:")
+                && vcx.read(|cx| card.read(cx).status_for_test()) == "live"
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the fixture page never became ready"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            vcx.run_until_parked();
+        }
+
+        let body = vcx.debug_bounds("browser-body").expect("the page body");
+        let (view_w, view_h) = (viewport.0 as f32, viewport.1 as f32);
+        let (body_w, body_h) = (f32::from(body.size.width), f32::from(body.size.height));
+        let scale = (body_w / view_w).min(body_h / view_h);
+        let image_left = f32::from(body.origin.x) + (body_w - view_w * scale) / 2.0;
+        let image_top = f32::from(body.origin.y) + (body_h - view_h * scale) / 2.0;
+        let button = Point::new(
+            px(image_left + 140.0 * scale),
+            px(image_top + 90.0 * scale),
+        );
+
+        vcx.simulate_click(button, Modifiers::none());
+        vcx.run_until_parked();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let state = vcx.update(|_, cx| {
+                card.update(cx, |card, _| card.command(BrowserOp::State))
+            });
+            if let Ok(BrowserOutcome::State(snapshot)) = state
+                && snapshot.title == "CLICKED"
+            {
+                break;
+            }
+            let probe = vcx.read(|cx| card.read(cx).human_click_for_test());
+            assert!(
+                std::time::Instant::now() < deadline,
+                "a human click never reached the page: probe={probe:?} button={button:?} body={body:?}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            vcx.run_until_parked();
+        }
+
+        let center = body.center();
+        vcx.simulate_event(ScrollWheelEvent {
+            position: center,
+            delta: ScrollDelta::Pixels(point(px(0.0), px(600.0))),
+            modifiers: Modifiers::none(),
+            touch_phase: TouchPhase::Moved,
+        });
+        vcx.run_until_parked();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let state = vcx.update(|_, cx| {
+                card.update(cx, |card, _| card.command(BrowserOp::State))
+            });
+            if let Ok(BrowserOutcome::State(snapshot)) = state
+                && snapshot.scroll_y > 0.0
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "a human wheel never scrolled the page"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            vcx.run_until_parked();
+        }
     }
 
     #[test]
@@ -10113,18 +10455,25 @@ mod admin_toggle_tests {
         let mut store = WorkspaceStore::new();
         let a = store.add("A".into(), WorkspaceIcon::Star, std::env::temp_dir());
         let b = store.add("B".into(), WorkspaceIcon::Star, std::env::temp_dir());
-        let (current, agent, terminal, note, off_agent, off_note) = {
+        let (current, agent, terminal, note, browser, off_agent, off_note) = {
             let canvas = &mut store.workspace_mut(a.id).unwrap().canvas;
             let current = canvas.add_agent(AgentKind::Omp, bounds());
             let agent = canvas.add_agent(AgentKind::Claude, bounds());
             let terminal = canvas.add();
             let note = canvas.add_note("primeira linha\nresto".into(), bounds());
+            let browser = canvas.add_browser(
+                "Navegador".into(),
+                "https://a.test".into(),
+                "desktop".into(),
+                bounds(),
+            );
             let off_agent = canvas.add_agent(AgentKind::Codex, bounds());
             let off_note = canvas.add_note("não conectado".into(), bounds());
             canvas.connect(current.id, ConnectionTarget::Card(agent.id));
             canvas.connect(current.id, ConnectionTarget::Card(terminal.id));
             canvas.connect(current.id, ConnectionTarget::Note(note.id));
-            (current, agent, terminal, note, off_agent, off_note)
+            canvas.connect(current.id, ConnectionTarget::Card(browser.id));
+            (current, agent, terminal, note, browser, off_agent, off_note)
         };
         let remote = store
             .workspace_mut(b.id)
@@ -10143,9 +10492,19 @@ mod admin_toggle_tests {
             });
 
         let mentions = connected_mentions(&store, a.id, current.id);
-        assert_eq!(mentions.len(), 4, "terminal, two notes and the agent");
+        assert_eq!(
+            mentions.len(),
+            5,
+            "terminal, two notes, the browser and the agent"
+        );
         assert!(mentions.iter().any(|mention| {
             mention.kind == MentionKind::Terminal && mention.name == terminal.title
+        }));
+        assert!(mentions.iter().any(|mention| {
+            mention.kind == MentionKind::Browser
+                && mention.name == "Navegador"
+                && mention.insert == format!("@Navegador (#{})", browser.id)
+                && mention.detail.contains("Computador")
         }));
         assert!(mentions.iter().any(|mention| {
             mention.kind == MentionKind::Note

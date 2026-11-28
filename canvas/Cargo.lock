@@ -1006,7 +1006,7 @@ dependencies = [
 
 [[package]]
 name = "canvas"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "auri-protocol",
  "canvas-ui",
@@ -1022,7 +1022,7 @@ dependencies = [
 
 [[package]]
 name = "canvas-ui"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "anyhow",
  "async-channel 2.5.0",
