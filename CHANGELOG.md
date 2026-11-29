@@ -1,6 +1,6 @@
 # Changelog
 
-## [v0.1.6] — não lançado
+## [v0.1.6] — 2026-11-28
 
 ### Adicionado
 
