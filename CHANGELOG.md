@@ -29,6 +29,28 @@
 - A skill gerenciada ganhou a seção de navegador, incluindo os verbos, os
   formatos de texto/JSON e o limite de confiança do conteúdo da página.
 
+### Corrigido
+
+- A rolagem do cartão de navegador não chega mais segundos atrasada nem em
+  tiques. A causa estava no próprio Chromium: o screencast reduz a taxa quando
+  o cliente demora a confirmar cada frame (`Page.screencastFrameAck`) — medido
+  no mesmo binário, 0 ms de atraso dá 60 fps, +20 ms cai para 9 fps e +250 ms
+  para 3 fps. O código antigo decodificava o JPEG antes de confirmar e ainda
+  dormia 16 ms por frame, então o ack chegava tarde e a página travava com
+  movimento (2-4 s de atraso percebido). Agora o ack sai imediatamente numa
+  thread própria, a decodificação pinta só o frame mais novo e os velhos são
+  descartados. Rolagem, clique e tecla também não esperam mais o snapshot da
+  barra de endereço: ele é adiado até a fila de input ficar 250 ms ociosa e a
+  navegação da página atualiza a barra por eventos. O Chromium passa a subir com
+  ANGLE sobre a GPU real (`--use-gl=angle --use-angle=gl`) em vez de SwiftShader,
+  qualidade de screencast 70 e `/dev/shm` de verdade (sem
+  `--disable-dev-shm-usage`). No teste live, o cartão de 620x480 foi de 0,7 para
+  ~60 fps e a pior rolagem caiu para ~35 ms; em 1440x900 o teto vira o encode
+  JPEG do Chromium (16-27 fps). A rolagem coalesce eventos enfileirados e os
+  testes `input_defers_its_snapshot_and_navigation_is_immediate` e
+  `coalescing_sums_adjacent_wheels_and_never_crosses_input` fixam o
+  comportamento, com piso de 10 fps no teste live.
+
 ## [v0.1.5] — 2026-11-27
 
 ### Corrigido

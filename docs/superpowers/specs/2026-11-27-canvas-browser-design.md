@@ -374,10 +374,32 @@ de endereço. O que mudou:
 - **Performance da página.** O estado anterior media 2,0 fps e 599 ms de clique
   em um Chromium headless: o crate injetava `--disable-gpu`, o screencast
   esperava 80 ms por ack e pulava um frame em dois, e cada clique/Enter ainda
-  esperava até 250 ms pelo URL. Agora o GPU é habilitado, o ack é 16 ms, não há
-  frame skip, a captura é feita no retângulo do cartão, e o clique não espera
-  navegação. O teste live `live_frame_rate_and_click_latency` mede o antes e o
-  depois (aprox. 2→9 fps no cartão de 620 px e 599→~250-390 ms no clique).
+  esperava até 250 ms pelo URL. Agora o GPU é habilitado, não há frame skip, a
+  captura é feita no retângulo do cartão, e o clique não espera navegação.
+- **O screencast se auto-limitava pelo ack.** A causa dos 2-4 s de atraso e da
+  rolagem em tiques era o próprio Chromium: ele mede quanto tempo o cliente
+  demora para confirmar (`Page.screencastFrameAck`) cada frame e reduz a taxa
+  quando o ack atrasa. Medido com o mesmo Chromium: 0 ms de atraso → 60 fps;
+  +20 ms → 9 fps; +250 ms → 3 fps. A implementação antiga decodificava o JPEG
+  *antes* de confirmar, além de dormir 16 ms por frame, então cada ack chegava
+  tarde e a página caía para ~1 fps justamente quando havia movimento. Agora o
+  listener só enfileira o ack numa thread dedicada (que escreve no Chromium
+  imediatamente) e devolve; a decodificação corre atrás e pinta apenas o frame
+  mais novo, descartando os velhos. O snapshot de endereço também saiu do
+  caminho do input: rolagem/clique/tecla marcam o snapshot como pendente e ele
+  só é publicado quando a fila de input fica 250 ms ociosa; navegação da própria
+  página chega por eventos (`frameNavigated`, `navigatedWithinDocument`,
+  `frameStoppedLoading`, `loadEventFired`). Medido no teste live: cartão de
+  620x480 foi de 0,7 para ~60 fps, e a pior rolagem caiu para ~35 ms; em
+  1440x900 o teto é o encode JPEG do Chromium, 16-27 fps.
+- **GPU real, não SwiftShader.** Headless Chrome sem display cai para
+  SwiftShader (Vulkan por software) mesmo com `--enable-gpu`. O launch agora
+  passa `--use-gl=angle --use-angle=gl` (ANGLE sobre o GL da GPU), com
+  `--enable-zero-copy`; se o driver não inicializar, o próprio Chrome volta para
+  SwiftShader. Numa página com `filter: blur`, o mesmo Chromium medido por CDP
+  deu 4,7 fps e 220 ms de rolagem média em SwiftShader contra 11-25 fps e 87 ms
+  com a GPU AMD; sem um display para o ANGLE, a queda é exatamente a do
+  sintoma relatado.
 - **Viewport = cartão.** A página é leiauteada no tamanho real do corpo do
   cartão (a janela do navegador), não em 1440 px encolhidos. O perfil de cliente
   (`desktop`, `iphone-15`, ...) fornece user agent, touch e DPR; a largura/altura
@@ -388,18 +410,21 @@ de endereço. O que mudou:
   `canvas-types`, `browser_tabs_add_switch_and_close_without_a_live_session`,
   `clicking_the_client_chip_opens_its_menu` (o chip inteiro, não o caret),
   `a_new_tab_focuses_an_empty_omnibox`,
-  `a_normal_agent_with_a_browser_edge_lists_and_reaches_it` e os testes live
+  `a_normal_agent_with_a_browser_edge_lists_and_reaches_it`,
+  `input_defers_its_snapshot_and_navigation_is_immediate`,
+  `coalescing_sums_adjacent_wheels_and_never_crosses_input`,
+  `a_merged_scroll_cannot_fly_past_the_page` e os testes live
   `browser_live_human_click_and_scroll_reach_the_page` (ponteiro humano),
   `browser_live_host_round_trip` (clique/roda pelo caminho do CLI do agente) e
-  `live_frame_rate_and_click_latency` (diagnóstico de fps/latência).
-  O teste de render do cartão indisponível continua cobrindo `browser-title`,
-  `browser-body` e `browser-unavailable`.
-- **Teto conhecido.** O screencast JPEG do Chromium headless ainda limita a
-  página a ~9 fps no teste de animação contínua (a UI nativa e o terminal são
-  independentes). Para 60 fps como um navegador nativo, a próxima decisão é de
-  arquitetura: Chrome headful em um display virtual/offscreen, uma janela real
-  do Chrome para o humano, ou uma webview nativa — não mais um ajuste de
-  constante no screencast.
+  `live_frame_rate_and_click_latency` (fps/latência, com piso de 10 fps no
+  cartão). O teste de render do cartão indisponível continua cobrindo
+  `browser-title`, `browser-body` e `browser-unavailable`.
+- **Teto conhecido.** O teto em cartão grande (1440x900) é o encode JPEG do
+  Chromium: 16-27 fps. Num cartão de 620x480 o screencast entrega ~60 fps. A
+  rolagem do humano agora custa uma chamada CDP (~35 ms de pior caso medido),
+  sem snapshot no caminho. Se o encode virar o gargalo em cartões grandes, a
+  próxima decisão é de arquitetura: capturar num tamanho menor e escalar na
+  pintura, ou Chrome headful num display virtual.
 
 Limitação declarada: não há abas em paralelo com renderers independentes. O
 custo de memória/CPU de N Chromiums não entra neste corte; se o uso pedir abas

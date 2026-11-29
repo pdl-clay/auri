@@ -1,8 +1,9 @@
 //! A canvas card showing one headless Chromium as a live screencast.
 //!
 //! The UI thread never launches or talks to Chromium: [`BrowserSession::spawn`]
-//! owns a worker thread, and [`BrowserCard::new`] returns immediately. Frames,
-//! snapshots and failures arrive on an async channel drained by a GPUI task.
+//! owns a worker thread, and [`BrowserCard::new`] returns immediately. Frames
+//! arrive on their own latest-wins channel, snapshots and failures on another,
+//! each drained by a GPUI task.
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -21,7 +22,7 @@ use gpui_component::menu::{DropdownMenu, PopupMenu, PopupMenuItem};
 
 use crate::browser::{self, BrowserClient};
 use crate::browser_session::{
-    BrowserEvent, BrowserOp, BrowserOutcome, BrowserSession, BrowserSnapshot,
+    BrowserEvent, BrowserOp, BrowserOutcome, BrowserSession, BrowserSnapshot, BrowserStreams,
 };
 use crate::canvas::Canvas;
 use crate::card_frame::{CardFrame, DragMode, DragToken, resize_handle};
@@ -157,13 +158,13 @@ impl BrowserCard {
 
         let mut status = BrowserStatus::Starting;
         let mut session = None;
-        let mut events = None;
+        let mut streams = None;
         match browser::discover_chrome() {
             Ok(chrome) => {
                 match BrowserSession::spawn(client, url.clone(), chrome.path, sandbox, profile) {
-                    Ok((spawned, receiver)) => {
+                    Ok((spawned, spawned_streams)) => {
                         session = Some(spawned);
-                        events = Some(receiver);
+                        streams = Some(spawned_streams);
                     }
                     Err(error) => {
                         status = BrowserStatus::Unavailable(format!(
@@ -179,12 +180,28 @@ impl BrowserCard {
             }
         }
 
-        // Draining the channel off the render path is what turns worker frames
-        // and failures into card state; the task ends with the entity.
-        if let Some(receiver) = events {
+        // Frames and control events have their own tasks: a slow snapshot must
+        // never delay the page, and a burst of frames must never crowd out an
+        // address-bar update or a failure. Both tasks end with the entity.
+        if let Some(BrowserStreams { frames, events }) = streams {
+            cx.spawn(async move |this, cx| {
+                while let Ok(image) = frames.recv().await {
+                    if this
+                        .update(cx, |card, cx| {
+                            card.assign_frame(image, cx);
+                            cx.notify();
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+            .detach();
+
             cx.spawn(async move |this, cx| {
                 loop {
-                    match receiver.recv().await {
+                    match events.recv().await {
                         Ok(event) => {
                             if this
                                 .update(cx, |card, cx| card.apply_event(event, cx))
@@ -650,10 +667,6 @@ impl BrowserCard {
     /// is only synced from `render` (which has one) when it is not focused.
     fn apply_event(&mut self, event: BrowserEvent, cx: &mut Context<Self>) {
         match event {
-            BrowserEvent::Frame(image) => {
-                self.assign_frame(image, cx);
-                cx.notify();
-            }
             BrowserEvent::Snapshot(snapshot) => {
                 self.url = snapshot.url.clone();
                 if !self.address_focused {

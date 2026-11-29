@@ -2,9 +2,9 @@
 //!
 //! The UI thread never launches or talks to Chromium directly: [`BrowserSession::spawn`]
 //! starts a worker thread that launches the browser, applies the emulated client,
-//! starts a JPEG screencast and then serves commands. Screencast frames arrive as
-//! [`BrowserEvent::Frame`] values; every command also publishes a fresh
-//! [`BrowserEvent::Snapshot`].
+//! starts a JPEG screencast and then serves commands. Decoded frames arrive on
+//! [`BrowserStreams::frames`] (one slot, newest wins); address-bar state and
+//! failures arrive on [`BrowserStreams::events`].
 
 use crate::browser::{BrowserClient, desktop_user_agent};
 use auro::gpui::RenderImage;
@@ -14,6 +14,7 @@ use headless_chrome::browser::tab::point::Point;
 use headless_chrome::protocol::cdp::types::Event;
 use headless_chrome::protocol::cdp::{Emulation, Input, Network, Page, Runtime};
 use headless_chrome::{Browser, LaunchOptions, Tab};
+use std::collections::VecDeque;
 use std::ffi::OsStr;
 use std::io::Write as _;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -21,13 +22,22 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-/// How often a new frame may be acknowledged. Chromium waits for the ack
-/// before painting the next one, so this is the frame-rate cap (60 fps).
-/// The old 80 ms cap (~12.5 fps) plus every-second-frame produced a visibly
-/// delayed page; the decode runs off the UI thread and already gates us.
-const FRAME_ACK_INTERVAL: Duration = Duration::from_millis(16);
+/// JPEG quality of the screencast. The default (80) costs encode time in
+/// Chromium and decode time here on every frame; 70 is visually identical at
+/// card sizes and buys a few frames per second during motion.
+const FRAME_QUALITY: u32 = 70;
+
+/// How long the worker may wait for input before delivering a snapshot that a
+/// previous command deferred. Input is never queued behind this snapshot, so
+/// the address bar catches up a moment after the user stops typing/scrolling.
+const IDLE_SNAPSHOT_INTERVAL: Duration = Duration::from_millis(250);
+
+/// A merged scroll cannot exceed this many CSS pixels. When a backlog of wheel
+/// events is collapsed into one dispatch, the user wants to catch up, not to
+/// fly past several screens.
+const MAX_COALESCED_SCROLL: f64 = 4000.0;
 
 /// Full-page screenshots are capped so a pathological page cannot allocate
 /// gigabytes for one image.
@@ -148,11 +158,20 @@ pub struct BrowserSnapshot {
     pub ready: bool,
 }
 
-/// Everything the worker pushes at the UI.
+/// Everything the worker pushes at the UI that is not a frame.
 pub enum BrowserEvent {
-    Frame(Arc<RenderImage>),
     Snapshot(BrowserSnapshot),
     Unavailable(String),
+}
+
+/// The live pipes of one browser.
+///
+/// Frames are latest-wins: a painted page that falls behind shows the newest
+/// frame, never a queue of stale ones. Events are lossless: a snapshot or a
+/// failure is never replaced by a newer frame.
+pub struct BrowserStreams {
+    pub frames: async_channel::Receiver<Arc<RenderImage>>,
+    pub events: async_channel::Receiver<BrowserEvent>,
 }
 
 /// What a command produced.
@@ -240,16 +259,17 @@ impl BrowserSession {
         chrome: PathBuf,
         sandbox: bool,
         profile: PathBuf,
-    ) -> std::io::Result<(Self, async_channel::Receiver<BrowserEvent>)> {
+    ) -> std::io::Result<(Self, BrowserStreams)> {
         if let Some(parent) = profile.parent() {
             secure_dir(parent)?;
         }
         secure_dir(&profile)?;
 
-        // Room for one pending snapshot and one frame: a static page paints a
-        // single frame, and with a one-slot queue that frame lost the race
-        // with the startup snapshot and the card stayed blank forever.
-        let (event_tx, event_rx) = async_channel::bounded(2);
+        // Events are few (snapshots, one failure) and must not be lost, so the
+        // channel has room for a burst. Frames have their own one-slot channel
+        // and always replace each other.
+        let (event_tx, event_rx) = async_channel::bounded(8);
+        let (frame_tx, frame_rx) = async_channel::bounded(1);
         let (command_tx, command_rx) = mpsc::channel();
         let (done_tx, done_rx) = mpsc::channel();
         let pid = Arc::new(AtomicU32::new(0));
@@ -268,6 +288,7 @@ impl BrowserSession {
                     sandbox,
                     worker_profile,
                     event_tx,
+                    frame_tx,
                     command_rx,
                     worker_pid,
                     worker_shutdown,
@@ -284,7 +305,10 @@ impl BrowserSession {
                 profile,
                 shutdown,
             },
-            event_rx,
+            BrowserStreams {
+                frames: frame_rx,
+                events: event_rx,
+            },
         ))
     }
 
@@ -393,13 +417,14 @@ fn worker(
     sandbox: bool,
     profile: PathBuf,
     events: async_channel::Sender<BrowserEvent>,
+    frames: async_channel::Sender<Arc<RenderImage>>,
     commands: mpsc::Receiver<Command>,
     pid: Arc<AtomicU32>,
     shutdown: Arc<AtomicBool>,
     done: mpsc::Sender<()>,
 ) {
     if let Err(detail) = run(
-        client, url, chrome, sandbox, &profile, &events, &commands, &pid, &shutdown,
+        client, url, chrome, sandbox, &profile, &events, &frames, &commands, &pid, &shutdown,
     ) {
         let _ = events.force_send(BrowserEvent::Unavailable(detail.clone()));
         drain_commands(&commands, &detail);
@@ -430,6 +455,7 @@ fn run(
     sandbox: bool,
     profile: &Path,
     events: &async_channel::Sender<BrowserEvent>,
+    frames: &async_channel::Sender<Arc<RenderImage>>,
     commands: &mpsc::Receiver<Command>,
     pid: &AtomicU32,
     shutdown: &AtomicBool,
@@ -450,6 +476,23 @@ fn run(
             OsStr::new("--disable-blink-features=AutomationControlled"),
             OsStr::new("--ignore-gpu-blocklist"),
             OsStr::new("--enable-gpu-rasterization"),
+            // Headless Chrome's GPU process has no display, so ANGLE falls
+            // back to SwiftShader (software Vulkan) unless told otherwise.
+            // Measured on a CSS-filter page: 4.7 fps and 220 ms average wheel
+            // latency on SwiftShader, 11-25 fps and 87 ms through the real
+            // AMD GPU. If the driver cannot initialize, Chrome falls back to
+            // SwiftShader by itself and the card still works.
+            OsStr::new("--use-gl=angle"),
+            OsStr::new("--use-angle=gl"),
+            // Composite the captured surface without a CPU copy when the
+            // driver supports it.
+            OsStr::new("--enable-zero-copy"),
+        ])
+        .ignore_default_args(vec![
+            // The crate forces shared memory into the temp dir for containers
+            // with a 64 MB /dev/shm. A desktop has a real tmpfs there, and the
+            // fallback path costs a copy on every composited frame.
+            OsStr::new("--disable-dev-shm-usage"),
         ])
         .build()
         .map_err(|error| format!("browser launch options: {error}"))?;
@@ -469,7 +512,7 @@ fn run(
     let Some(id) = browser.get_process_id() else {
         // Without a PID there is nothing for the exit guard to signal; the
         // browser object still owns teardown.
-        return serve(browser, client, url, events, commands, navigating);
+        return serve(browser, client, url, events, frames, commands, navigating);
     };
     // Registered before the session serves any command, so a normal app exit
     // at any point from here on kills this Chromium. `serve` owns the browser
@@ -477,7 +520,7 @@ fn run(
     // process is gone and its PID cannot be reused while registered.
     exit_guard::register(id);
     pid.store(id, Ordering::Relaxed);
-    let result = serve(browser, client, url, events, commands, navigating);
+    let result = serve(browser, client, url, events, frames, commands, navigating);
     exit_guard::unregister(id);
     result
 }
@@ -489,6 +532,7 @@ fn serve(
     client: &'static BrowserClient,
     url: String,
     events: &async_channel::Sender<BrowserEvent>,
+    frames: &async_channel::Sender<Arc<RenderImage>>,
     commands: &mpsc::Receiver<Command>,
     navigating: Arc<AtomicBool>,
 ) -> Result<(), String> {
@@ -507,19 +551,53 @@ fn serve(
     let effective = viewport.unwrap_or((client.width, client.height));
     apply_client(&tab, client, effective, &headless_agent)?;
 
-    let (raw_tx, raw_rx) = mpsc::sync_channel::<(String, u32)>(4);
+    let (raw_tx, raw_rx) = mpsc::sync_channel::<String>(4);
     let listener_tx = raw_tx.clone();
     let listener_navigating = Arc::clone(&navigating);
+    let refresh = Arc::new(AtomicBool::new(false));
+    let listener_refresh = Arc::clone(&refresh);
+    // Acks get their own thread. Chromium's screencast throttles itself by how
+    // late the ack arrives (measured here: +20 ms per frame fell from 60 to
+    // 9 fps, +250 ms to 3 fps), and an ack is a CDP round trip. Doing it on
+    // the event thread made every frame wait for the previous ack; the
+    // listener must only enqueue, never block. The thread holds a weak tab so
+    // a failed startup cannot keep the browser alive through this worker.
+    let (ack_tx, ack_rx) = mpsc::channel::<u32>();
+    let ack_tab = Arc::downgrade(&tab);
+    let ack = std::thread::Builder::new()
+        .name("auri-browser-acks".to_string())
+        .spawn(move || {
+            while let Ok(session_id) = ack_rx.recv() {
+                let Some(tab) = ack_tab.upgrade() else {
+                    break;
+                };
+                let _ = tab.ack_screencast(session_id);
+            }
+        })
+        .map_err(|error| format!("browser ack worker failed: {error}"))?;
     let listener: Arc<dyn EventListener<Event> + Send + Sync> = Arc::new(move |event: &Event| {
         match event {
             Event::PageScreencastFrame(frame) => {
+                // Acknowledge before doing anything else: the ack is what asks
+                // Chromium for the next frame, and decoding must never stand
+                // in that path. Stale frames are dropped later instead.
+                let _ = ack_tx.send(frame.params.session_id);
                 // Dropping stale frames is what keeps the UI responsive.
-                let _ = listener_tx.try_send((frame.params.data.clone(), frame.params.session_id));
+                let _ = listener_tx.try_send(frame.params.data.clone());
             }
             // The main document finished loading, so `ready` may report true
             // again even if the URL still lags in target info.
             Event::PageLoadEventFired(_) => {
                 listener_navigating.store(false, Ordering::Relaxed);
+                listener_refresh.store(true, Ordering::Relaxed);
+            }
+            // The page moved on its own (link, redirect, history API). The
+            // worker has no command to hang a snapshot on, so it refreshes
+            // the address bar and tab title when it next goes idle.
+            Event::PageFrameNavigated(_)
+            | Event::PageNavigatedWithinDocument(_)
+            | Event::PageFrameStoppedLoading(_) => {
+                listener_refresh.store(true, Ordering::Relaxed);
             }
             _ => {}
         }
@@ -545,26 +623,49 @@ fn serve(
         return Err(format!("browser navigation failed: {error:#}"));
     }
 
-    let pump_tab = Arc::clone(&tab);
-    let pump_events = events.clone();
+    let pump_frames_tx = frames.clone();
     let pump = std::thread::Builder::new()
         .name("auri-browser-frames".to_string())
-        .spawn(move || pump_frames(pump_tab, raw_rx, pump_events))
+        .spawn(move || pump_frames(raw_rx, pump_frames_tx))
         .map_err(|error| format!("browser frame pump failed: {error}"))?;
 
-    // The initial snapshot must not be dropped under a burst of frames, and
-    // must never block the worker if the UI stops polling: `force_send`
-    // replaces whatever is queued instead of waiting for room.
-    if let Ok(snapshot) = snapshot(
-        &tab,
-        client,
-        viewport.unwrap_or((client.width, client.height)),
-        &navigating,
-    ) {
-        let _ = events.force_send(BrowserEvent::Snapshot(snapshot));
-    }
+    publish_snapshot(&tab, client, viewport, &navigating, events);
 
-    while let Ok(command) = commands.recv() {
+    let mut pending: VecDeque<Command> = VecDeque::new();
+    // A snapshot the last command deferred: input keeps priority, and the
+    // address bar catches up as soon as the queue goes quiet.
+    let mut snapshot_pending = false;
+
+    loop {
+        let command = match pending.pop_front() {
+            Some(command) => command,
+            None => {
+                let wait = if snapshot_pending || refresh.load(Ordering::Relaxed) {
+                    IDLE_SNAPSHOT_INTERVAL
+                } else {
+                    Duration::from_secs(1)
+                };
+                match commands.recv_timeout(wait) {
+                    Ok(command) => command,
+                    Err(RecvTimeoutError::Timeout) => {
+                        if snapshot_pending || refresh.swap(false, Ordering::Relaxed) {
+                            snapshot_pending = false;
+                            publish_snapshot(&tab, client, viewport, &navigating, events);
+                        }
+                        continue;
+                    }
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
+            }
+        };
+
+        // Take everything already queued before the next CDP call. Adjacent
+        // wheel events collapse into one dispatch: replaying a backlog notch
+        // by notch is what made the page arrive seconds behind the pointer.
+        while let Ok(command) = commands.try_recv() {
+            push_pending(&mut pending, command);
+        }
+
         let Command { op, reply } = command;
         if matches!(op, BrowserOp::Shutdown) {
             if let Some(reply) = reply {
@@ -573,9 +674,10 @@ fn serve(
             break;
         }
 
-        // No URL polling here. It delayed every click/Enter by up to 250 ms,
-        // which is exactly the input lag felt in the page. The post-command
-        // snapshot and the separate `state` verb already expose navigation.
+        // Navigation answers immediately: its address belongs in the omnibox
+        // at once. Input ops defer, and no op ever waits for a snapshot
+        // before the next one runs.
+        let snapshot_policy = snapshot_policy(&op);
         let result = handle(
             &tab,
             &mut client,
@@ -588,18 +690,20 @@ fn serve(
         if let Some(reply) = reply {
             let _ = reply.send(result);
         }
-        if let Ok(snapshot) = snapshot(
-            &tab,
-            client,
-            viewport.unwrap_or((client.width, client.height)),
-            &navigating,
-        ) {
-            let _ = events.try_send(BrowserEvent::Snapshot(snapshot));
+        match snapshot_policy {
+            SnapshotPolicy::Immediate => {
+                refresh.store(false, Ordering::Relaxed);
+                snapshot_pending = false;
+                publish_snapshot(&tab, client, viewport, &navigating, events);
+            }
+            SnapshotPolicy::Deferred => snapshot_pending = true,
         }
     }
 
     let _ = tab.stop_screencast();
     let _ = tab.remove_event_listener(&listener);
+    // Removing the listener drops the last ack sender, which ends the worker.
+    let _ = ack.join();
     let _ = pump.join();
     drop(tab);
     drop(browser);
@@ -609,7 +713,7 @@ fn serve(
 fn start_screencast(tab: &Tab, frame_size: (u32, u32)) -> Result<(), String> {
     tab.start_screencast(
         Some(Page::StartScreencastFormatOption::Jpeg),
-        Some(60),
+        Some(FRAME_QUALITY),
         Some(frame_size.0),
         Some(frame_size.1),
         None,
@@ -886,6 +990,96 @@ fn dispatch_touch(tab: &Tab, x: f64, y: f64, start: bool) -> Result<(), String> 
     Ok(())
 }
 
+/// Send the page's current address, title and readiness to the card.
+///
+/// One `Runtime.evaluate` replaces the previous `get_title` + `get_url` +
+/// evaluate trio: every extra round trip here used to sit between the user's
+/// wheel/click and the next one being dispatched. Errors are ignored: the
+/// document may be mid-navigation, and the next refresh will succeed.
+fn publish_snapshot(
+    tab: &Tab,
+    client: &BrowserClient,
+    viewport: Option<(u32, u32)>,
+    navigating: &AtomicBool,
+    events: &async_channel::Sender<BrowserEvent>,
+) {
+    if let Ok(snapshot) = snapshot(
+        tab,
+        client,
+        viewport.unwrap_or((client.width, client.height)),
+        navigating,
+    ) {
+        // Replaces an older queued snapshot instead of waiting for room: the
+        // newest state is the only one worth showing.
+        let _ = events.force_send(BrowserEvent::Snapshot(snapshot));
+    }
+}
+
+/// Merge a queued wheel event into the one before it, so a backlog of wheel
+/// input turns into one dispatch instead of a replay.
+fn push_pending(pending: &mut VecDeque<Command>, command: Command) {
+    if let Some(last) = pending.back_mut() {
+        if last.reply.is_none() && command.reply.is_none() && merge_scroll(&mut last.op, &command.op)
+        {
+            return;
+        }
+    }
+    pending.push_back(command);
+}
+
+fn merge_scroll(previous: &mut BrowserOp, next: &BrowserOp) -> bool {
+    match (previous, next) {
+        (
+            BrowserOp::Scroll { x, y, dx, dy },
+            BrowserOp::Scroll {
+                x: next_x,
+                y: next_y,
+                dx: next_dx,
+                dy: next_dy,
+            },
+        ) => {
+            *x = *next_x;
+            *y = *next_y;
+            *dx = (*dx + *next_dx).clamp(-MAX_COALESCED_SCROLL, MAX_COALESCED_SCROLL);
+            *dy = (*dy + *next_dy).clamp(-MAX_COALESCED_SCROLL, MAX_COALESCED_SCROLL);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// When a command's address-bar refresh may run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SnapshotPolicy {
+    /// Publish now: the command changes what the page *is*.
+    Immediate,
+    /// Wait until the input queue goes quiet: the command is the human using
+    /// the page, and a snapshot between keystrokes or wheel notches is exactly
+    /// the latency this module exists to avoid.
+    Deferred,
+}
+
+fn snapshot_policy(op: &BrowserOp) -> SnapshotPolicy {
+    match op {
+        BrowserOp::Goto(_)
+        | BrowserOp::Back
+        | BrowserOp::Forward
+        | BrowserOp::Reload
+        | BrowserOp::Stop
+        | BrowserOp::Client(_) => SnapshotPolicy::Immediate,
+        BrowserOp::Click { .. }
+        | BrowserOp::ClickSelector(_)
+        | BrowserOp::Scroll { .. }
+        | BrowserOp::Type { .. }
+        | BrowserOp::Key(_)
+        | BrowserOp::Viewport { .. }
+        | BrowserOp::FrameSize { .. }
+        | BrowserOp::Screenshot { .. }
+        | BrowserOp::State
+        | BrowserOp::Shutdown => SnapshotPolicy::Deferred,
+    }
+}
+
 /// A page is ready only when the current document finished loading and no
 /// navigation this session started is still pending. Target info and
 /// `document.readyState` describe the old document until the new one commits,
@@ -900,13 +1094,9 @@ fn snapshot(
     viewport: (u32, u32),
     navigating: &AtomicBool,
 ) -> Result<BrowserSnapshot, String> {
-    let url = tab.get_url();
-    let title = tab
-        .get_title()
-        .map_err(|error| format!("snapshot title failed: {error:#}"))?;
     let evaluated = tab
         .call_method(Runtime::Evaluate {
-            expression: "({sx: scrollX, sy: scrollY, ready: document.readyState === \"complete\"})"
+            expression: "({u: location.href, t: document.title, sx: scrollX, sy: scrollY, ready: document.readyState === \"complete\"})"
                 .to_string(),
             object_group: None,
             include_command_line_api: None,
@@ -929,6 +1119,16 @@ fn snapshot(
         .result
         .value
         .ok_or_else(|| "snapshot: evaluate returned no value".to_string())?;
+    let url = value
+        .get("u")
+        .and_then(|v| v.as_str())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| tab.get_url());
+    let title = value
+        .get("t")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
     Ok(BrowserSnapshot {
         url,
         title,
@@ -1040,47 +1240,29 @@ fn decode_screencast_frame(data: &str) -> Result<Arc<RenderImage>, String> {
     Ok(Arc::new(RenderImage::new([frame])))
 }
 
-/// Queue one decoded frame.
+/// Hand one decoded frame to the UI.
 ///
-/// A static page paints exactly one frame, so losing it to a busy queue would
-/// leave the card blank until the page paints again. Snapshots share this
-/// channel; wait briefly for room instead of dropping the frame, then fall
-/// back to dropping it (a newer frame will follow when the page changes).
-fn queue_frame(events: &async_channel::Sender<BrowserEvent>, frame: Arc<RenderImage>) {
-    let mut pending = BrowserEvent::Frame(frame);
-    for _ in 0..20 {
-        match events.try_send(pending) {
-            Ok(()) => return,
-            Err(async_channel::TrySendError::Full(event)) => {
-                pending = event;
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            Err(async_channel::TrySendError::Closed(_)) => return,
-        }
-    }
+/// The channel holds exactly one frame, so a frame that is already waiting is
+/// replaced: the card only ever paints the newest page state instead of a
+/// queue of stale ones.
+fn queue_frame(frames: &async_channel::Sender<Arc<RenderImage>>, frame: Arc<RenderImage>) {
+    let _ = frames.force_send(frame);
 }
 
-/// Throttle acks, decode frames off the worker and forward the newest one.
-fn pump_frames(
-    tab: Arc<Tab>,
-    raw: mpsc::Receiver<(String, u32)>,
-    events: async_channel::Sender<BrowserEvent>,
-) {
-    let mut last_ack: Option<Instant> = None;
-    while let Ok((data, session_id)) = raw.recv() {
-        if let Some(last) = last_ack {
-            let elapsed = last.elapsed();
-            if elapsed < FRAME_ACK_INTERVAL {
-                std::thread::sleep(FRAME_ACK_INTERVAL - elapsed);
-            }
+/// Decode only the newest frame and hand it to the UI.
+///
+/// Frames are already acknowledged when they arrive, so anything waiting
+/// behind the current one is stale by definition: it is dropped instead of
+/// being decoded and painted late. Pacing is Chromium's job: it paints when
+/// the page changes, and an ack delay is what makes it paint slower.
+fn pump_frames(raw: mpsc::Receiver<String>, frames: async_channel::Sender<Arc<RenderImage>>) {
+    while let Ok(mut data) = raw.recv() {
+        while let Ok(newer) = raw.try_recv() {
+            data = newer;
         }
-        if let Ok(frame) = decode_screencast_frame(&data) {
-            queue_frame(&events, frame);
+        if let Ok(decoded) = decode_screencast_frame(&data) {
+            queue_frame(&frames, decoded);
         }
-        // Chrome does not paint another frame until this one is acknowledged,
-        // even when it could not be decoded.
-        let _ = tab.ack_screencast(session_id);
-        last_ack = Some(Instant::now());
     }
 }
 
@@ -1088,6 +1270,7 @@ fn pump_frames(
 mod tests {
     use super::*;
     use crate::browser::{client_by_id, discover_chrome};
+    use std::time::Instant;
 
     #[test]
     fn jpeg_frames_decode_to_bgra_render_images() {
@@ -1186,6 +1369,114 @@ mod tests {
     }
 
     #[test]
+    fn input_defers_its_snapshot_and_navigation_is_immediate() {
+        let wheel = BrowserOp::Scroll {
+            x: Some(1.0),
+            y: Some(2.0),
+            dx: 0.0,
+            dy: 120.0,
+        };
+        assert_eq!(snapshot_policy(&wheel), SnapshotPolicy::Deferred);
+        assert_eq!(
+            snapshot_policy(&BrowserOp::Click { x: 1.0, y: 2.0 }),
+            SnapshotPolicy::Deferred
+        );
+        assert_eq!(
+            snapshot_policy(&BrowserOp::ClickSelector("#b".into())),
+            SnapshotPolicy::Deferred
+        );
+        assert_eq!(
+            snapshot_policy(&BrowserOp::Type {
+                selector: None,
+                text: "a".into()
+            }),
+            SnapshotPolicy::Deferred
+        );
+        assert_eq!(
+            snapshot_policy(&BrowserOp::Key("Enter".into())),
+            SnapshotPolicy::Deferred
+        );
+        assert_eq!(
+            snapshot_policy(&BrowserOp::Goto("https://example.com".into())),
+            SnapshotPolicy::Immediate
+        );
+        assert_eq!(snapshot_policy(&BrowserOp::Back), SnapshotPolicy::Immediate);
+    }
+
+    fn queued(op: BrowserOp) -> Command {
+        Command { op, reply: None }
+    }
+
+    #[test]
+    fn coalescing_sums_adjacent_wheels_and_never_crosses_input() {
+        let mut pending = VecDeque::new();
+        push_pending(
+            &mut pending,
+            queued(BrowserOp::Scroll {
+                x: Some(10.0),
+                y: Some(20.0),
+                dx: 0.0,
+                dy: 100.0,
+            }),
+        );
+        push_pending(
+            &mut pending,
+            queued(BrowserOp::Scroll {
+                x: Some(11.0),
+                y: Some(21.0),
+                dx: 5.0,
+                dy: 100.0,
+            }),
+        );
+        assert_eq!(pending.len(), 1, "two wheel events become one dispatch");
+        match &pending[0].op {
+            BrowserOp::Scroll { x, y, dx, dy } => {
+                assert_eq!(*x, Some(11.0), "the newest pointer position wins");
+                assert_eq!(*y, Some(21.0));
+                assert_eq!((*dx, *dy), (5.0, 200.0), "deltas add up");
+            }
+            _ => panic!("expected a merged scroll"),
+        }
+
+        push_pending(&mut pending, queued(BrowserOp::Click { x: 1.0, y: 2.0 }));
+        push_pending(
+            &mut pending,
+            queued(BrowserOp::Scroll {
+                x: None,
+                y: None,
+                dx: 0.0,
+                dy: 50.0,
+            }),
+        );
+        assert_eq!(
+            pending.len(),
+            3,
+            "a click keeps its place between the wheel bursts"
+        );
+        assert!(matches!(pending[1].op, BrowserOp::Click { .. }));
+    }
+
+    #[test]
+    fn a_merged_scroll_cannot_fly_past_the_page() {
+        let mut pending = VecDeque::new();
+        for _ in 0..100 {
+            push_pending(
+                &mut pending,
+                queued(BrowserOp::Scroll {
+                    x: None,
+                    y: None,
+                    dx: 0.0,
+                    dy: 600.0,
+                }),
+            );
+        }
+        match &pending[0].op {
+            BrowserOp::Scroll { dy, .. } => assert_eq!(*dy, MAX_COALESCED_SCROLL),
+            _ => panic!("expected a merged scroll"),
+        }
+    }
+
+    #[test]
     fn ready_needs_a_complete_document_and_no_pending_navigation() {
         assert!(is_ready(true, false));
         assert!(!is_ready(false, false), "an incomplete document is not ready");
@@ -1206,7 +1497,7 @@ mod tests {
         std::fs::set_permissions(&chrome, perms).unwrap();
 
         let client = client_by_id("desktop").unwrap();
-        let (session, _events) = BrowserSession::spawn(
+        let (session, _streams) = BrowserSession::spawn(
             client,
             "about:blank".into(),
             chrome,
@@ -1227,7 +1518,7 @@ mod tests {
     fn launch_failure_surfaces_as_browser_unavailable() {
         let dir = tempfile::tempdir().unwrap();
         let client = client_by_id("desktop").unwrap();
-        let (session, events) = BrowserSession::spawn(
+        let (session, streams) = BrowserSession::spawn(
             client,
             "about:blank".into(),
             PathBuf::from("/nonexistent/chrome-does-not-exist"),
@@ -1235,7 +1526,7 @@ mod tests {
             dir.path().join("profile"),
         )
         .unwrap();
-        match events.recv_blocking() {
+        match streams.events.recv_blocking() {
             Ok(BrowserEvent::Unavailable(detail)) => assert!(!detail.is_empty()),
             _ => panic!("expected an unavailable event"),
         }
@@ -1252,7 +1543,6 @@ mod tests {
             assert!(!remaining.is_zero(), "no snapshot before the deadline");
             match events.recv_blocking() {
                 Ok(BrowserEvent::Snapshot(snapshot)) => return snapshot,
-                Ok(BrowserEvent::Frame(_)) => {}
                 Ok(BrowserEvent::Unavailable(detail)) => {
                     panic!("browser unavailable: {detail}")
                 }
@@ -1272,7 +1562,7 @@ mod tests {
             base64::engine::general_purpose::STANDARD.encode(html)
         );
         let client = client_by_id("pixel-8").unwrap();
-        let (session, events) = BrowserSession::spawn(
+        let (session, streams) = BrowserSession::spawn(
             client,
             "about:blank".into(),
             chrome.path,
@@ -1280,7 +1570,7 @@ mod tests {
             dir.path().join("profile"),
         )
         .unwrap();
-        let first = next_snapshot(&events);
+        let first = next_snapshot(&streams.events);
         assert_eq!(first.viewport_width, 412);
         session
             .command(BrowserOp::Goto(url), Duration::from_secs(3))
@@ -1386,7 +1676,7 @@ mod tests {
             base64::engine::general_purpose::STANDARD.encode(html)
         );
         let client = client_by_id("desktop").unwrap();
-        let (session, events) = BrowserSession::spawn(
+        let (session, streams) = BrowserSession::spawn(
             client,
             url,
             chrome.path,
@@ -1394,21 +1684,24 @@ mod tests {
             dir.path().join("profile"),
         )
         .unwrap();
+        let BrowserStreams { frames, events } = streams;
 
         let started = Instant::now();
-        let mut frames = 0usize;
+        let mut frames_seen = 0usize;
         let mut snapshots = 0usize;
         while started.elapsed() < Duration::from_secs(3) {
+            if frames.try_recv().is_ok() {
+                frames_seen += 1;
+            }
             match events.try_recv() {
-                Ok(BrowserEvent::Frame(_)) => frames += 1,
                 Ok(BrowserEvent::Snapshot(_)) => snapshots += 1,
                 Ok(BrowserEvent::Unavailable(detail)) => panic!("browser unavailable: {detail}"),
                 Err(_) => std::thread::sleep(Duration::from_millis(5)),
             }
         }
         eprintln!(
-            "full 1440 frames={frames} in 3.0s => {:.1} fps; snapshots={snapshots}",
-            frames as f64 / 3.0
+            "full 1440 frames={frames_seen} in 3.0s => {:.1} fps; snapshots={snapshots}",
+            frames_seen as f64 / 3.0
         );
 
         session
@@ -1432,8 +1725,10 @@ mod tests {
         let resized_at = Instant::now();
         let mut resized_frames = 0usize;
         while resized_at.elapsed() < Duration::from_secs(3) {
+            if frames.try_recv().is_ok() {
+                resized_frames += 1;
+            }
             match events.try_recv() {
-                Ok(BrowserEvent::Frame(_)) => resized_frames += 1,
                 Ok(BrowserEvent::Snapshot(_)) => {}
                 Ok(BrowserEvent::Unavailable(detail)) => panic!("browser unavailable: {detail}"),
                 Err(_) => std::thread::sleep(Duration::from_millis(5)),
@@ -1442,6 +1737,14 @@ mod tests {
         eprintln!(
             "display 620x480 frames={resized_frames} in 3.0s => {:.1} fps",
             resized_frames as f64 / 3.0
+        );
+        // Regression guard for the screencast stall: Chromium throttles its
+        // own frame rate when an ack arrives late, and a display-sized card
+        // must paint well above 10 fps. The stalled pipeline delivered
+        // 2-4 frames in 3 s here.
+        assert!(
+            resized_frames >= 30,
+            "a card-sized live page must paint at least 10 fps, got {resized_frames} frames in 3 s"
         );
 
         let before = Instant::now();
@@ -1459,6 +1762,27 @@ mod tests {
             before.elapsed(),
             click
         );
+
+        // Scrolling is the human's hot path: a wheel command must come back
+        // without a snapshot or any other round trip behind it.
+        let mut worst_scroll = Duration::ZERO;
+        for _ in 0..20 {
+            let wheel_started = Instant::now();
+            session
+                .command(
+                    BrowserOp::Scroll {
+                        x: Some(300.0),
+                        y: Some(240.0),
+                        dx: 0.0,
+                        dy: 120.0,
+                    },
+                    Duration::from_secs(3),
+                )
+                .unwrap();
+            worst_scroll = worst_scroll.max(wheel_started.elapsed());
+        }
+        eprintln!("scroll latency: worst={worst_scroll:?} over 20 wheel events");
+
         let state = session
             .command(BrowserOp::State, Duration::from_secs(3))
             .unwrap();
